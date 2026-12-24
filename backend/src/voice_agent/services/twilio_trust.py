@@ -7,6 +7,7 @@ import httpx
 import structlog
 
 from voice_agent.config import Settings
+from voice_agent.security.credentials import verify_secret
 
 logger = structlog.get_logger(__name__)
 HIGH_RISK_DEMO_NUMBERS = {"+15550199999"}
@@ -39,9 +40,23 @@ class CallerTrustService:
                     )
                     resp.raise_for_status()
                     data = resp.json()
-                    line_type = str(data.get("line_type_intelligence", {}).get("type", "mobile"))
-                    swapped = bool(data.get("sim_swap", {}).get("swapped_period"))
-                    score = 90 if swapped else (45 if line_type == "voip" else 20)
+                    line_info = data.get("line_type_intelligence")
+                    line_type = str(
+                        (line_info if isinstance(line_info, dict) else {}).get("type") or "mobile"
+                    )
+                    sim_swap_pkg = data.get("sim_swap")
+                    last_sim_swap = (
+                        sim_swap_pkg.get("last_sim_swap")
+                        if isinstance(sim_swap_pkg, dict)
+                        else None
+                    )
+                    swapped = bool(
+                        (last_sim_swap if isinstance(last_sim_swap, dict) else {}).get(
+                            "swapped_in_period"
+                        )
+                    )
+                    is_voip = line_type in {"fixedVoip", "nonFixedVoip"}
+                    score = 90 if swapped else (45 if is_voip else 20)
                     return CallerRiskAssessment(
                         phone=phone,
                         line_type=line_type,
@@ -49,7 +64,7 @@ class CallerTrustService:
                         risk_score=score,
                         source="twilio_lookup_v2",
                     )
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
                 logger.warning("twilio_lookup_failed", error=str(exc))
                 return CallerRiskAssessment(
                     phone=phone,
@@ -124,8 +139,8 @@ class CallerTrustService:
 
         expected_pin = str(customer["pin"])
         expected_otp = str(customer["otp"])
-        if hmac.compare_digest(cleaned, expected_pin):
+        if verify_secret(cleaned, expected_pin):
             return True, "dtmf_pin"
-        if hmac.compare_digest(cleaned, expected_otp):
+        if verify_secret(cleaned, expected_otp):
             return True, "otp_code"
         return False, "dtmf_pin"

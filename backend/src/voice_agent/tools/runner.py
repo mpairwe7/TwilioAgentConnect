@@ -22,6 +22,20 @@ class ToolSpec:
     filler_phrase: str
     spoken_fallback: str
     handler: ToolHandler
+    input_schema: dict[str, Any] = field(
+        default_factory=lambda: {"type": "object", "properties": {}}
+    )
+
+
+def export_tool_schemas(tools: dict[str, ToolSpec]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": spec.name,
+            "description": spec.description,
+            "parameters": spec.input_schema,
+        }
+        for spec in tools.values()
+    ]
 
 
 @dataclass(frozen=True)

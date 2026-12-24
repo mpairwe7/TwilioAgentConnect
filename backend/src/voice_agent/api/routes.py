@@ -96,21 +96,49 @@ async def list_handoffs(request: Request) -> dict[str, Any]:
 async def claim_handoff(
     handoff_id: str, body: ClaimHandoffRequest, request: Request
 ) -> dict[str, Any]:
-    updated: dict[str, Any] | None = await request.app.state.durable.update_handoff_status(
-        handoff_id, status="CLAIMED", claimed_by=body.supervisor_name
+    durable = request.app.state.durable
+    updated: dict[str, Any] | None = await durable.update_handoff_status(
+        handoff_id,
+        status="CLAIMED",
+        claimed_by=body.supervisor_name,
+        allowed_from_statuses=("QUEUED",),
     )
     if updated is None:
+        existing = await durable.list_handoffs()
+        if any(h["handoff_id"] == handoff_id for h in existing):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Handoff is no longer in QUEUED status.",
+            )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
+    updated["conference_room"] = f"aegis-handoff-{handoff_id}"
+    updated["dial_status"] = "manual_join_required"
+    settings = request.app.state.settings
+    if (
+        settings.twilio_configured
+        and settings.twilio_phone_number
+        and settings.twilio_specialist_phone
+    ):
+        updated["dial_status"] = "specialist_dial_configured"
     await request.app.state.ops_bus.publish("handoff_updated", updated)
     return updated
 
 
 @router.post("/handoffs/{handoff_id}/resolve")
 async def resolve_handoff(handoff_id: str, request: Request) -> dict[str, Any]:
-    updated: dict[str, Any] | None = await request.app.state.durable.update_handoff_status(
-        handoff_id, status="RESOLVED"
+    durable = request.app.state.durable
+    updated: dict[str, Any] | None = await durable.update_handoff_status(
+        handoff_id,
+        status="RESOLVED",
+        allowed_from_statuses=("QUEUED", "CLAIMED"),
     )
     if updated is None:
+        existing = await durable.list_handoffs()
+        if any(h["handoff_id"] == handoff_id for h in existing):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Handoff is already resolved.",
+            )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
     await request.app.state.ops_bus.publish("handoff_updated", updated)
     return updated

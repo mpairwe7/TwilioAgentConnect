@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from importlib.metadata import version as pkg_version
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from tac import TAC, TACConfig
 from tac.channels.voice import VoiceChannel
@@ -19,6 +20,35 @@ class TACStatus:
     stt_fallback_provider: str
     tts_provider: str
     tts_voice: str
+    tts_fallback_provider: str
+    tts_fallback_voice: str
+
+
+def _attach_failover_element(
+    twiml_xml: str,
+    *,
+    stt_fallback: str,
+    tts_fallback: str,
+    tts_fallback_voice: str,
+) -> str:
+    root = ET.fromstring(twiml_xml)
+    relay = root.find(".//ConversationRelay")
+    if relay is None:
+        return twiml_xml
+    target = relay.find("Language")
+    if target is None:
+        target = relay
+    if target.find("Failover") is None:
+        ET.SubElement(
+            target,
+            "Failover",
+            attrib={
+                "transcriptionProvider": stt_fallback,
+                "ttsProvider": tts_fallback,
+                "voice": tts_fallback_voice,
+            },
+        )
+    return '<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(root, encoding="unicode")
 
 
 class TACIntegration:
@@ -29,11 +59,13 @@ class TACIntegration:
         self.voice_channel: VoiceChannel | None = None
         self.mode = "simulator"
 
-        if settings.twilio_configured:
+        if settings.twilio_configured and settings.twilio_api_key and settings.twilio_api_secret:
             tac_config = TACConfig.model_validate(
                 {
                     "account_sid": settings.twilio_account_sid,
                     "auth_token": settings.twilio_auth_token,
+                    "api_key": settings.twilio_api_key,
+                    "api_secret": settings.twilio_api_secret,
                     "region": settings.region,
                     "phone_number": settings.twilio_phone_number or None,
                     "voice_public_domain": settings.twilio_public_domain,
@@ -46,6 +78,8 @@ class TACIntegration:
             self.tac = TAC(config=tac_config)
             self.voice_channel = VoiceChannel(self.tac)
             self.mode = "live_tac"
+        elif settings.twilio_configured:
+            self.mode = "twiml_only"
 
     def build_conversation_relay_twiml(
         self,
@@ -69,15 +103,30 @@ class TACIntegration:
             "dtmf_detection": True,
             "ignore_backchannel": True,
             "report_input_during_agent_speech": "any",
+            "languages": [
+                {
+                    "code": "en-US",
+                    "transcription_provider": stt,
+                    "tts_provider": self._settings.tts_provider,
+                    "voice": self._settings.tts_voice,
+                }
+            ],
             "custom_parameters": {
                 "sttFallbackProvider": self._settings.stt_fallback_provider,
+                "ttsFallbackProvider": self._settings.tts_fallback_provider,
                 "region": self._settings.region,
                 **(custom_parameters or {}),
             },
         }
-        return generate_twiml(
+        raw_xml = generate_twiml(
             websocket_url=self._settings.websocket_public_url,
             options=options,
+        )
+        return _attach_failover_element(
+            raw_xml,
+            stt_fallback=self._settings.stt_fallback_provider,
+            tts_fallback=self._settings.tts_fallback_provider,
+            tts_fallback_voice=self._settings.tts_fallback_voice,
         )
 
     def status(self) -> TACStatus:
@@ -90,4 +139,6 @@ class TACIntegration:
             stt_fallback_provider=self._settings.stt_fallback_provider,
             tts_provider=self._settings.tts_provider,
             tts_voice=self._settings.tts_voice,
+            tts_fallback_provider=self._settings.tts_fallback_provider,
+            tts_fallback_voice=self._settings.tts_fallback_voice,
         )

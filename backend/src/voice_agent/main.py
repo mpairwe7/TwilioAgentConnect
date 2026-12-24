@@ -1,8 +1,10 @@
+import asyncio
 import json
 import os
 import signal
 import threading
-from collections.abc import AsyncIterator
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -18,8 +20,10 @@ from voice_agent.llm.provider import create_llm_provider
 from voice_agent.memory.conversation_memory import create_memory_client
 from voice_agent.ops.bus import OpsEventBus
 from voice_agent.protocol import (
+    ConfigUpdatedEvent,
     DtmfEvent,
     ErrorEvent,
+    InfoEvent,
     InterruptEvent,
     OutboundRelayMessage,
     PromptEvent,
@@ -44,9 +48,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if cfg.app_env != "local" and not cfg.operator_api_key:
+            raise RuntimeError("OPERATOR_API_KEY must be set when APP_ENV is not local.")
         durable = create_durable_store(cfg.database_url)
         hot_state = create_hot_state_store(cfg.redis_url)
-        await durable.init_schema()
+        await durable.init_schema(seed_demo=(cfg.app_env == "local"))
         memory = create_memory_client(cfg, durable)
         trust = CallerTrustService(cfg)
         llm = create_llm_provider(cfg)
@@ -77,12 +83,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.tool_runner = tool_runner
         app.state.tools = tools
 
+        loop = asyncio.get_running_loop()
         previous_sigterm: Any = None
         installed_sigterm = threading.current_thread() is threading.main_thread()
 
         def _handle_sigterm(signum: int, frame: Any) -> None:
             drain.start_drain()
-            if callable(previous_sigterm):
+
+            def _drain_then_delegate() -> None:
+                async def _sequence() -> None:
+                    await drain.wait_or_handoff(timeout_seconds=cfg.drain_timeout_seconds)
+                    if callable(previous_sigterm):
+                        previous_sigterm(signum, frame)
+                    elif previous_sigterm == signal.SIG_DFL:
+                        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                        os.kill(os.getpid(), signum)
+
+                loop.create_task(_sequence())
+
+            if drain.active_count > 0 and not loop.is_closed():
+                loop.call_soon_threadsafe(_drain_then_delegate)
+            elif callable(previous_sigterm):
                 previous_sigterm(signum, frame)
             elif previous_sigterm == signal.SIG_DFL:
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -112,6 +133,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def security_headers_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = request_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        if cfg.app_env != "local":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return response
+
     app.include_router(api_router)
 
     @app.get("/health/live")
@@ -136,8 +175,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await verify_twilio_request(request, request.app.state.settings)
         drain: DrainController = request.app.state.drain
         if drain.is_draining:
+            form = await request.form()
+            drain_id = str(form.get("CallSid") or f"drain-{uuid.uuid4().hex[:8]}")
             fallback_xml = HandoffManager.build_conference_twiml(
-                json.dumps({"handoff_id": "node-drain-overflow"})
+                json.dumps({"handoff_id": drain_id})
             )
             return Response(content=fallback_xml, media_type="application/xml")
         twiml_xml = request.app.state.tac_integration.build_conversation_relay_twiml()
@@ -153,7 +194,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.websocket("/ws/ops")
     async def ops_websocket(websocket: WebSocket) -> None:
-        expected_key = websocket.app.state.settings.operator_api_key
+        settings = websocket.app.state.settings
+        expected_key = settings.operator_api_key
+        if not expected_key and settings.app_env != "local":
+            await websocket.close(code=1008)
+            return
         if expected_key and websocket.query_params.get("api_key", "") != expected_key:
             await websocket.close(code=1008)
             return
@@ -193,9 +238,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
         registered_sid: str | None = None
+        disconnected_abruptly = False
         try:
             while True:
                 raw_text = await websocket.receive_text()
+                if len(raw_text.encode("utf-8")) > state.settings.max_ws_frame_bytes:
+                    if orchestrator.call_sid:
+                        await state.durable.append_audit_event(
+                            orchestrator.call_sid,
+                            "WS_FRAME_TOO_LARGE",
+                            "WARN",
+                            "Rejected oversized inbound WebSocket frame.",
+                            metadata={"size_bytes": len(raw_text.encode("utf-8"))},
+                        )
+                    await websocket.close(code=1009)
+                    return
                 payload = json.loads(raw_text)
                 event = parse_inbound_event(payload)
 
@@ -215,10 +272,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await orchestrator.handle_interrupt(event)
                 elif isinstance(event, DtmfEvent):
                     await orchestrator.handle_dtmf(event)
+                elif isinstance(event, InfoEvent):
+                    await orchestrator.handle_info(event)
+                elif isinstance(event, ConfigUpdatedEvent):
+                    await orchestrator.handle_config_updated(event)
                 elif isinstance(event, ErrorEvent):
                     await orchestrator.handle_error(event)
-        except WebSocketDisconnect:
-            pass
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            disconnected_abruptly = True
         except Exception as exc:
             logger.warning("relay_ws_error", call_sid=orchestrator.call_sid, error=str(exc))
             if orchestrator.call_sid:
@@ -226,6 +287,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             if registered_sid:
                 state.drain.unregister(registered_sid)
-            await orchestrator.close()
+            await orchestrator.close(terminal=not disconnected_abruptly)
 
     return app

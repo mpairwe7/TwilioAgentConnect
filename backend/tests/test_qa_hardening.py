@@ -1,0 +1,456 @@
+import asyncio
+from collections.abc import AsyncIterator
+from types import SimpleNamespace
+from typing import Any
+from xml.etree import ElementTree as ET
+
+from fastapi.testclient import TestClient
+from opentelemetry import trace
+from starlette.websockets import WebSocketDisconnect
+
+from voice_agent.config import Settings
+from voice_agent.evals.runner import receive_turn_frames
+from voice_agent.llm.provider import (
+    AnthropicStreamingProvider,
+    GeminiStreamingProvider,
+    LLMChunk,
+    OpenAIStreamingProvider,
+)
+from voice_agent.main import create_app
+from voice_agent.security.credentials import verify_secret
+from voice_agent.stores.durable import SQLiteDurableStore
+from voice_agent.tools.runner import export_tool_schemas
+
+
+def test_twiml_contains_native_language_and_failover_element() -> None:
+    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+    with TestClient(app) as client:
+        resp = client.post("/twiml")
+        assert resp.status_code == 200
+        root = ET.fromstring(resp.text)
+        lang = root.find(".//ConversationRelay/Language")
+        assert lang is not None
+        assert lang.attrib["code"] == "en-US"
+        failover = lang.find("Failover")
+        assert failover is not None
+        assert failover.attrib["transcriptionProvider"] == "google"
+        assert failover.attrib["ttsProvider"] == "google"
+        assert failover.attrib["voice"] == "en-US-Neural2-F"
+
+
+def test_provider_failover_and_info_events_keep_call_live() -> None:
+    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+    call_sid = "CA_FAILOVER_EVENT"
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/conversation-relay") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "sessionId": "SES_FO",
+                    "callSid": call_sid,
+                    "from": "+15550100100",
+                    "to": "+18005550199",
+                }
+            )
+            receive_turn_frames(ws)
+            ws.send_json({"type": "info", "name": "dtmf_ready", "value": True})
+            ws.send_json(
+                {
+                    "type": "config-updated",
+                    "transcriptionProvider": "google",
+                    "ttsProvider": "google",
+                    "voice": "en-US-Neural2-F",
+                }
+            )
+            ws.send_json({"type": "prompt", "voicePrompt": "Hello?", "last": True})
+            frames, end_frame = receive_turn_frames(ws)
+            assert end_frame is None
+            assert any(f.get("type") == "text" for f in frames)
+
+        detail = client.get(f"/api/calls/{call_sid}").json()
+        event_types = [e["event_type"] for e in detail["audit_events"]]
+        assert "RELAY_INFO" in event_types
+        assert "PROVIDER_FAILOVER" in event_types
+
+
+def test_websocket_reconnect_recovers_verified_session() -> None:
+    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+    call_sid = "CA_RECONNECT_1"
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/conversation-relay") as ws1:
+            ws1.send_json(
+                {
+                    "type": "setup",
+                    "sessionId": "SES_RC_1",
+                    "callSid": call_sid,
+                    "from": "+15550100100",
+                    "to": "+18005550199",
+                }
+            )
+            receive_turn_frames(ws1)
+            for digit in "4821":
+                ws1.send_json({"type": "dtmf", "digit": digit})
+            receive_turn_frames(ws1)
+
+        with client.websocket_connect("/ws/conversation-relay") as ws2:
+            ws2.send_json(
+                {
+                    "type": "setup",
+                    "sessionId": "SES_RC_2",
+                    "callSid": call_sid,
+                    "from": "+15550100100",
+                    "to": "+18005550199",
+                }
+            )
+            reconnect_frames, _ = receive_turn_frames(ws2)
+            greeting = "".join(
+                str(f.get("token", "")) for f in reconnect_frames if f["type"] == "text"
+            )
+            assert "welcome back" in greeting.lower()
+            ws2.send_json({"type": "prompt", "voicePrompt": "Check recent charges", "last": True})
+            frames, _ = receive_turn_frames(ws2)
+            text = "".join(str(f.get("token", "")) for f in frames if f["type"] == "text")
+            assert "flagged charge" in text.lower()
+
+        detail = client.get(f"/api/calls/{call_sid}").json()
+        event_types = [e["event_type"] for e in detail["audit_events"]]
+        assert "SESSION_RECOVERED" in event_types
+        assert detail["guardrail"]["identity_verified"] is True
+
+
+async def test_dispute_idempotency_freeze_replay_and_hashed_credentials() -> None:
+    store = SQLiteDurableStore(":memory:")
+    await store.init_schema()
+
+    cust = await store.get_customer_by_phone("+15550100100")
+    assert cust is not None
+    assert str(cust["pin"]).startswith("pbkdf2_sha256$")
+    assert cust["pin"] != "4821"
+    assert verify_secret("4821", str(cust["pin"]))
+    assert not verify_secret("9999", str(cust["pin"]))
+
+    d1 = await store.create_dispute("CA_IDEM", cust["customer_id"], "TechMart Zurich", 1840.0)
+    d2 = await store.create_dispute("CA_IDEM", cust["customer_id"], "TechMart Zurich", 1840.0)
+    assert d1["idempotent_replay"] is False
+    assert d2["idempotent_replay"] is True
+    assert d1["dispute_id"] == d2["dispute_id"]
+
+    f1 = await store.freeze_card(cust["customer_id"])
+    f2 = await store.freeze_card(cust["customer_id"])
+    assert f1 is not None and f1["already_frozen"] is False
+    assert f2 is not None and f2["already_frozen"] is True
+    await store.close()
+
+
+def test_oversized_ws_frame_rejected_with_1009() -> None:
+    app = create_app(Settings(database_url="sqlite:///:memory:", max_ws_frame_bytes=1024))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/conversation-relay") as ws:
+            ws.send_text("x" * 2048)
+            try:
+                ws.receive_text()
+            except WebSocketDisconnect as exc:
+                assert exc.code == 1009
+            else:
+                raise AssertionError("Expected WebSocketDisconnect with code 1009")
+
+
+def test_http_security_headers_and_request_id() -> None:
+    app = create_app(
+        Settings(
+            database_url="sqlite:///:memory:",
+            app_env="staging",
+            operator_api_key="staging-ops-key",
+        )
+    )
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/system/status",
+            headers={"X-Request-Id": "req-qa-123", "X-API-Key": "staging-ops-key"},
+        )
+        assert res.status_code == 200
+        assert res.headers["X-Request-Id"] == "req-qa-123"
+        assert res.headers["X-Content-Type-Options"] == "nosniff"
+        assert res.headers["X-Frame-Options"] == "DENY"
+        assert res.headers["Referrer-Policy"] == "no-referrer"
+        assert res.headers["Cache-Control"] == "no-store"
+        assert "max-age=31536000" in res.headers["Strict-Transport-Security"]
+
+
+def test_otel_genai_spans_recorded_without_raw_transcript(monkeypatch: Any) -> None:
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeSpan:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.attrs: dict[str, Any] = {}
+
+        def set_attribute(self, key: str, value: Any) -> None:
+            self.attrs[key] = value
+
+        def __enter__(self) -> "_FakeSpan":
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            recorded.append((self.name, dict(self.attrs)))
+
+    class _FakeTracer:
+        def start_as_current_span(self, name: str) -> _FakeSpan:
+            return _FakeSpan(name)
+
+    monkeypatch.setattr(trace, "get_tracer", lambda *_: _FakeTracer())
+    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+    secret_phrase = "unique-caller-secret-utterance"
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/conversation-relay") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "sessionId": "SES_OTEL",
+                    "callSid": "CA_OTEL_1",
+                    "from": "+15550100100",
+                    "to": "+18005550199",
+                }
+            )
+            receive_turn_frames(ws)
+            ws.send_json({"type": "prompt", "voicePrompt": secret_phrase, "last": True})
+            receive_turn_frames(ws)
+
+    names = [n for n, _ in recorded]
+    assert "invoke_agent" in names
+    assert "chat" in names
+    agent_attrs = next(attrs for n, attrs in recorded if n == "invoke_agent")
+    assert agent_attrs["gen_ai.operation.name"] == "invoke_agent"
+    assert agent_attrs["gen_ai.conversation.id"] == "CA_OTEL_1"
+    assert "voice.ttft_ms" in agent_attrs
+    assert secret_phrase not in str(recorded)
+
+
+async def test_live_llm_provider_structured_tool_call_parsing() -> None:
+    tool_schemas = export_tool_schemas({})
+
+    async def _gemini_stream() -> AsyncIterator[Any]:
+        yield SimpleNamespace(
+            text="Checking ",
+            function_calls=[SimpleNamespace(name="freeze_card", args={"reason": "fraud"})],
+        )
+
+    gemini = GeminiStreamingProvider(api_key="fake", model="gemini-2.5-flash")
+    gemini._client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content_stream=lambda **_: asyncio.sleep(0, result=_gemini_stream())
+            )
+        )
+    )
+    g_chunks = [
+        c
+        async for c in gemini.stream_turn(
+            system_prompt="sys",
+            history=[],
+            user_text="lock",
+            verified=True,
+            custom_parameters={},
+            tool_schemas=tool_schemas,
+        )
+    ]
+    assert any(c.type == "tool_call" and c.tool_name == "freeze_card" for c in g_chunks)
+
+    async def _openai_stream() -> AsyncIterator[Any]:
+        yield SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                function=SimpleNamespace(name="freeze_", arguments='{"reason":'),
+                            )
+                        ],
+                    )
+                )
+            ]
+        )
+        yield SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                function=SimpleNamespace(name="card", arguments='"fraud"}'),
+                            )
+                        ],
+                    )
+                )
+            ]
+        )
+
+    openai_p = OpenAIStreamingProvider(api_key="fake", model="gpt-4.1-mini")
+    openai_p._client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **_: asyncio.sleep(0, result=_openai_stream())
+            )
+        )
+    )
+    o_chunks = [
+        c
+        async for c in openai_p.stream_turn(
+            system_prompt="sys",
+            history=[],
+            user_text="lock",
+            verified=True,
+            custom_parameters={},
+            tool_schemas=tool_schemas,
+        )
+    ]
+    assert any(
+        c.type == "tool_call"
+        and c.tool_name == "freeze_card"
+        and c.tool_args == {"reason": "fraud"}
+        for c in o_chunks
+    )
+
+    class _AnthropicCM:
+        async def __aenter__(self) -> AsyncIterator[Any]:
+            return self._iter()
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+        async def _iter(self) -> AsyncIterator[Any]:
+            yield SimpleNamespace(
+                type="content_block_start",
+                content_block=SimpleNamespace(type="tool_use", name="freeze_card"),
+            )
+            yield SimpleNamespace(
+                type="content_block_delta",
+                delta=SimpleNamespace(type="input_json_delta", partial_json='{"reason":"lost"}'),
+            )
+            yield SimpleNamespace(type="content_block_stop")
+
+    anthropic_p = AnthropicStreamingProvider(api_key="fake", model="claude-haiku-4-5")
+    anthropic_p._client = SimpleNamespace(
+        messages=SimpleNamespace(stream=lambda **_: _AnthropicCM())
+    )
+    a_chunks = [
+        c
+        async for c in anthropic_p.stream_turn(
+            system_prompt="sys",
+            history=[],
+            user_text="lock",
+            verified=True,
+            custom_parameters={},
+            tool_schemas=tool_schemas,
+        )
+    ]
+    assert any(
+        c.type == "tool_call" and c.tool_name == "freeze_card" and c.tool_args == {"reason": "lost"}
+        for c in a_chunks
+    )
+
+
+def test_llm_timeout_triggers_warm_handoff() -> None:
+    class _HangingLLM:
+        name = "hanging-test"
+
+        async def stream_turn(self, **_: Any) -> AsyncIterator[LLMChunk]:
+            await asyncio.sleep(2.0)
+            yield LLMChunk(type="done")
+
+    app = create_app(Settings(database_url="sqlite:///:memory:", llm_turn_timeout_seconds=0.5))
+    call_sid = "CA_LLM_TIMEOUT"
+    with TestClient(app) as client:
+        app.state.llm = _HangingLLM()
+        with client.websocket_connect("/ws/conversation-relay") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "sessionId": "SES_TO",
+                    "callSid": call_sid,
+                    "from": "+15550100100",
+                    "to": "+18005550199",
+                }
+            )
+            receive_turn_frames(ws)
+            ws.send_json({"type": "prompt", "voicePrompt": "Hello?", "last": True})
+            _, end_frame = receive_turn_frames(ws)
+            assert end_frame is not None
+
+        detail = client.get(f"/api/calls/{call_sid}").json()
+        event_types = [e["event_type"] for e in detail["audit_events"]]
+        assert "LLM_TIMEOUT" in event_types
+
+
+def test_coderabbit_fixes_pan_expiry_handoff_lock_and_dispute_under_50() -> None:
+    from voice_agent.guardrails.fsm import GuardrailEngine, RiskTier
+    from voice_agent.llm.provider import _extract_dispute_amount
+    from voice_agent.security.redaction import PIIRedactor
+
+    res = PIIRedactor.redact("4111 1111 1111 1111 12 28")
+    assert "[REDACTED_PAN]" in res.text
+    assert "4111" not in res.text
+
+    assert _extract_dispute_amount("dispute 25 dollars") == 25.0
+    assert _extract_dispute_amount("dispute $25") == 25.0
+    assert _extract_dispute_amount("On Dec 24 I saw a $4,200 charge") == 4200.0
+
+    engine = GuardrailEngine()
+    engine.record_disclosure_spoken()
+    engine.submit_verification_attempt(True, "dtmf_pin")
+    engine.request_handoff("high_value_dispute", "over limit")
+    denied = engine.authorize_tool("freeze_card", RiskTier.WRITE_REVERSIBLE)
+    assert not denied.allowed
+    assert denied.code == "POLICY_DENIED"
+    assert denied.requires_handoff
+
+
+def test_coderabbit_fixes_non_local_operator_key_and_isolated_drain_rooms() -> None:
+    import pytest
+
+    with pytest.raises(RuntimeError, match="OPERATOR_API_KEY"):
+        with TestClient(
+            create_app(Settings(app_env="production", database_url="sqlite:///:memory:"))
+        ):
+            pass
+
+    app = create_app(Settings(database_url="sqlite:///:memory:"))
+    with TestClient(app) as client:
+        client.post("/api/admin/drain", json={"draining": True})
+        r1 = client.post("/twiml", data={"CallSid": "CA_DRAIN_A"})
+        r2 = client.post("/twiml", data={"CallSid": "CA_DRAIN_B"})
+        assert "aegis-handoff-CA_DRAIN_A" in r1.text
+        assert "aegis-handoff-CA_DRAIN_B" in r2.text
+        assert r1.text != r2.text
+
+
+async def test_coderabbit_fixes_conditional_claim_and_seed_gating() -> None:
+    from voice_agent.stores.durable import SQLiteDurableStore
+
+    prod_store = SQLiteDurableStore(":memory:")
+    await prod_store.init_schema(seed_demo=False)
+    assert await prod_store.get_customer_by_phone("+15550100100") is None
+    await prod_store.close()
+
+    app = create_app(Settings(database_url="sqlite:///:memory:"))
+    with TestClient(app) as client:
+        await app.state.durable.save_handoff(
+            {
+                "handoff_id": "HO-RACE-1",
+                "call_sid": "CA_RACE",
+                "reason_code": "high_value_dispute",
+                "urgency": "HIGH",
+                "status": "QUEUED",
+                "claimed_by": None,
+                "packet": {"handoff_id": "HO-RACE-1"},
+                "created_at": "2026-12-24T22:00:00Z",
+            }
+        )
+        first = client.post("/api/handoffs/HO-RACE-1/claim", json={"supervisor_name": "Alice"})
+        second = client.post("/api/handoffs/HO-RACE-1/claim", json={"supervisor_name": "Bob"})
+        assert first.status_code == 200
+        assert first.json()["conference_room"] == "aegis-handoff-HO-RACE-1"
+        assert second.status_code == 409

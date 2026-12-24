@@ -165,11 +165,16 @@ class GuardrailEngine:
                 ),
             )
 
-        if self.state.stage in (CallStage.HANDOFF_IN_PROGRESS, CallStage.CLOSED):
+        if self.state.stage in (
+            CallStage.HANDOFF_REQUESTED,
+            CallStage.HANDOFF_IN_PROGRESS,
+            CallStage.CLOSED,
+        ):
             return PolicyDecision(
                 allowed=False,
                 code="POLICY_DENIED",
-                reason=f"Blocked {tool_name}: call is in terminal stage {self.state.stage.value}.",
+                reason=f"Blocked {tool_name}: call is in stage {self.state.stage.value}.",
+                requires_handoff=self.state.stage == CallStage.HANDOFF_REQUESTED,
             )
 
         if tool_name == "open_fraud_dispute":

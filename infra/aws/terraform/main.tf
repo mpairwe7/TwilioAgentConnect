@@ -269,6 +269,11 @@ resource "aws_secretsmanager_secret" "database_url" {
   tags = local.tags
 }
 
+resource "aws_secretsmanager_secret" "operator_api_key" {
+  name = "${var.project_name}/operator-api-key"
+  tags = local.tags
+}
+
 resource "aws_secretsmanager_secret_version" "database_url" {
   secret_id     = aws_secretsmanager_secret.database_url.id
   secret_string = "postgresql://aegis:${urlencode(var.db_password)}@${aws_db_instance.postgres.endpoint}/aegis_voice"
@@ -312,6 +317,7 @@ resource "aws_iam_role_policy" "task_execution_secrets" {
         aws_secretsmanager_secret.twilio_auth.arn,
         aws_secretsmanager_secret.llm_api_key.arn,
         aws_secretsmanager_secret.database_url.arn,
+        aws_secretsmanager_secret.operator_api_key.arn,
       ]
     }]
   })
@@ -347,7 +353,8 @@ resource "aws_ecs_task_definition" "runtime" {
     secrets = [
       { name = "TWILIO_AUTH_TOKEN", valueFrom = aws_secretsmanager_secret.twilio_auth.arn },
       { name = "GEMINI_API_KEY", valueFrom = aws_secretsmanager_secret.llm_api_key.arn },
-      { name = "DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn }
+      { name = "DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn },
+      { name = "OPERATOR_API_KEY", valueFrom = aws_secretsmanager_secret.operator_api_key.arn }
     ]
   }])
 }

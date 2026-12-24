@@ -18,6 +18,9 @@ class Settings(BaseSettings):
 
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
+    twilio_api_key: str = ""
+    twilio_api_secret: str = ""
+    twilio_specialist_phone: str = ""
     twilio_public_domain: str = "http://localhost:8000"
     twilio_validate_signature: bool = False
     twilio_conversation_service_sid: str = ""
@@ -29,6 +32,10 @@ class Settings(BaseSettings):
     stt_fallback_provider: str = "google"
     tts_provider: str = "elevenlabs"
     tts_voice: str = "Jessica-flash_v2_5"
+    tts_fallback_provider: str = "google"
+    tts_fallback_voice: str = "en-US-Neural2-F"
+    llm_turn_timeout_seconds: float = Field(default=6.0, ge=0.5)
+    max_ws_frame_bytes: int = Field(default=16384, ge=1024)
     welcome_greeting: str = (
         "Hello, you have reached Aegis Bank Fraud Protection. "
         "This call is recorded for your security. "

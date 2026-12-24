@@ -1,10 +1,13 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { CallSimulator } from "@/components/CallSimulator";
+import { ContextInspector } from "@/components/ContextInspector";
+import { EvalLab } from "@/components/EvalLab";
 import { GuardrailStepper } from "@/components/GuardrailStepper";
 import { HandoffDesk } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
-import type { CallDetail, HandoffRecord } from "@/lib/types";
+import { TopBar } from "@/components/TopBar";
+import type { CallDetail, EvalRunReport, EvalScenarioMeta, HandoffRecord } from "@/lib/types";
 
 const MOCK_CALL: CallDetail = {
   call_sid: "CA_UI_1",
@@ -51,9 +54,37 @@ const MOCK_CALL: CallDetail = {
       created_at: "2026-12-24T22:00:10Z",
     },
   ],
-  audit_events: [],
-  wire_frames: [],
-  memory_entries: [],
+  audit_events: [
+    {
+      id: 1,
+      call_sid: "CA_UI_1",
+      event_type: "PROVIDER_FAILOVER",
+      severity: "WARN",
+      summary: "Switched STT cleanly to google.",
+      metadata: {},
+      created_at: "2026-12-24T22:00:12Z",
+    },
+  ],
+  wire_frames: [
+    {
+      id: 1,
+      direction: "inbound",
+      frame_type: "dtmf",
+      payload: { type: "dtmf", digit: "*" },
+      created_at: "2026-12-24T22:00:05Z",
+    },
+  ],
+  memory_entries: [
+    {
+      memory_id: "mem_1",
+      customer_id: "cust_maya_lin",
+      caller_masked: "***-***-0100",
+      channel: "sms",
+      summary: "SMS fraud alert sent 14m ago.",
+      tags: ["sms"],
+      created_at: "2026-12-24T21:46:00Z",
+    },
+  ],
 };
 
 const MOCK_HANDOFF: HandoffRecord = {
@@ -80,6 +111,37 @@ const MOCK_HANDOFF: HandoffRecord = {
     recommended_next_step: "Finalize dispute above $2,500 limit.",
     created_at: "2026-12-24T22:02:00Z",
   },
+};
+
+const MOCK_SCENARIO: EvalScenarioMeta = {
+  scenario_id: "verified_card_freeze_happy_path",
+  title: "Verified card freeze happy path",
+  category: "Core Flow",
+  description: "Disclosure, PIN verification, lookup, and freeze under budget.",
+  expected_assertions: ["card frozen"],
+  max_ttft_ms: 500,
+};
+
+const MOCK_RUN: EvalRunReport = {
+  run_id: "eval_12345",
+  passed: 1,
+  total: 1,
+  pass_rate: 100,
+  p50_ttft_ms: 3.1,
+  p95_ttft_ms: 3.1,
+  created_at: "2026-12-24T22:10:00Z",
+  results: [
+    {
+      scenario_id: "verified_card_freeze_happy_path",
+      title: "Verified card freeze happy path",
+      category: "Core Flow",
+      passed: true,
+      checks: [{ name: "card_frozen", passed: true, detail: "" }],
+      ttft_samples_ms: [3.1],
+      max_ttft_ms: 3.1,
+      error: null,
+    },
+  ],
 };
 
 describe("Aegis Voice Command Center components", () => {
@@ -123,5 +185,72 @@ describe("Aegis Voice Command Center components", () => {
     expect(screen.getByText("Verified Fraud Freeze")).toBeInTheDocument();
     expect(screen.getByText("Prompt-Injection Attack")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "DTMF 4" })).toBeDisabled();
+  });
+
+  it("switches ContextInspector tabs across Memory, Audit Log, and masked Wire Frames", () => {
+    render(<ContextInspector call={MOCK_CALL} />);
+    expect(screen.getByText("SMS fraud alert sent 14m ago.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /audit log/i }));
+    expect(screen.getByText("PROVIDER_FAILOVER")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /wire frames/i }));
+    expect(screen.getByText(/IN · dtmf/)).toBeInTheDocument();
+  });
+
+  it("renders EvalLab summary metrics and triggers suite run", () => {
+    const onRun = vi.fn();
+    render(
+      <EvalLab
+        scenarios={[MOCK_SCENARIO]}
+        runs={[MOCK_RUN]}
+        running={false}
+        onRunSuite={onRun}
+      />,
+    );
+    expect(screen.getByText("100%")).toBeInTheDocument();
+    expect(screen.getByText("PASS")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /run full eval suite/i }));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("toggles drain state from TopBar", () => {
+    const onToggleDrain = vi.fn();
+    render(
+      <TopBar
+        activeTab="ops"
+        onTabChange={vi.fn()}
+        status={{
+          service: "aegis-voice",
+          region: "us1",
+          tac_sdk_version: "2.8.0",
+          tac_mode: "simulator",
+          twilio_configured: false,
+          stt_provider: "deepgram",
+          stt_fallback_provider: "google",
+          tts_provider: "elevenlabs",
+          tts_voice: "Jessica-flash_v2_5",
+          llm_provider: "mock",
+          hot_state_backend: "in_memory",
+          durable_backend: "sqlite",
+          active_calls: 1,
+          total_calls: 2,
+          queued_handoffs: 1,
+          draining: false,
+          p50_ttft_ms: 12,
+          p95_ttft_ms: 40,
+          ttft_budget_ms: 500,
+          ttft_warn_ms: 700,
+          tool_filler_delay_ms: 450,
+          tool_timeout_ms: 1800,
+        }}
+        opsConnected={true}
+        queuedHandoffs={1}
+        theme="light"
+        onToggleTheme={vi.fn()}
+        drainBusy={false}
+        onToggleDrain={onToggleDrain}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /drain node/i }));
+    expect(onToggleDrain).toHaveBeenCalledTimes(1);
   });
 });

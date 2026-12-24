@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass, field
 
-_PAN_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+_DIGIT_RUN_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,}\d(?!\d)")
 _SSN_RE = re.compile(
     r"(?<!\d)\d{3}[ -]\d{2}[ -]\d{4}(?!\d)|\b(?:ssn|social security(?:\s+number)?)\s*(?:is|:|-)?\s*(\d{9})\b",
     re.IGNORECASE,
@@ -26,6 +26,42 @@ def _passes_luhn(digits: str) -> bool:
     return total % 10 == 0
 
 
+def _mask_pan_prefixes(segment: str) -> tuple[str, int]:
+    """Scan a digit/separator run and redact any valid Luhn (or formatted 16-digit) PAN prefix."""
+    digit_positions = [idx for idx, ch in enumerate(segment) if ch.isdigit()]
+    if len(digit_positions) < 13:
+        return segment, 0
+
+    out: list[str] = []
+    cursor = 0
+    count = 0
+    i = 0
+    while i < len(digit_positions):
+        matched_end: int | None = None
+        remaining = len(digit_positions) - i
+        if remaining >= 13:
+            for length in range(min(19, remaining), 12, -1):
+                start_pos = digit_positions[i]
+                end_pos = digit_positions[i + length - 1] + 1
+                raw_slice = segment[start_pos:end_pos]
+                digits = "".join(ch for ch in raw_slice if ch.isdigit())
+                if _passes_luhn(digits) or (
+                    length == 16 and (" " in raw_slice or "-" in raw_slice)
+                ):
+                    out.append(segment[cursor:start_pos])
+                    out.append("[REDACTED_PAN]")
+                    cursor = end_pos
+                    count += 1
+                    matched_end = i + length
+                    break
+        if matched_end is not None:
+            i = matched_end
+        else:
+            i += 1
+    out.append(segment[cursor:])
+    return "".join(out), count
+
+
 @dataclass(frozen=True)
 class RedactionResult:
     text: str
@@ -46,17 +82,13 @@ class PIIRedactor:
 
         def replace_pan(match: re.Match[str]) -> str:
             nonlocal total
-            raw = match.group(0)
-            digits = re.sub(r"[ -]", "", raw)
-            if len(digits) >= 13 and (
-                _passes_luhn(digits) or (len(digits) == 16 and (" " in raw or "-" in raw))
-            ):
-                total += 1
+            masked, replaced = _mask_pan_prefixes(match.group(0))
+            if replaced > 0:
+                total += replaced
                 categories.add("PAN")
-                return "[REDACTED_PAN]"
-            return raw
+            return masked
 
-        redacted = _PAN_CANDIDATE_RE.sub(replace_pan, text)
+        redacted = _DIGIT_RUN_RE.sub(replace_pan, text)
 
         def replace_ssn(match: re.Match[str]) -> str:
             nonlocal total

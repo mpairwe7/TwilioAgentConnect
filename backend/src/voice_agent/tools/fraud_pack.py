@@ -102,14 +102,13 @@ def build_fraud_domain_pack(
     async def request_replacement_card(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         await _maybe_delay(args)
         expedited = bool(args.get("expedited", True))
-        shipping_tier = "expedited" if expedited else "standard"
-        eta = "1 to 2 business days" if expedited else "5 to 7 business days"
         return {
             "expedited": expedited,
-            "eta": eta,
+            "queued": False,
+            "requires_handoff": True,
             "spoken_response": (
-                f"Your replacement card request is queued for {shipping_tier} shipping arriving in {eta} "
-                "at your verified address on file."
+                "Automated replacement card fulfillment is unavailable right now. "
+                "I will transfer you to a fraud specialist to complete the replacement request."
             ),
         }
 
@@ -120,9 +119,11 @@ def build_fraud_domain_pack(
         return {
             "channel": "sms",
             "pci_segregated": True,
+            "sms_sent": False,
+            "requires_handoff": True,
             "spoken_response": (
                 "For your security, I never accept full card numbers or security codes over voice. "
-                "I have sent a secure encrypted verification link by SMS to your mobile phone."
+                "SMS link delivery is unavailable right now, so I will transfer you to a specialist."
             ),
         }
 
@@ -146,6 +147,12 @@ def build_fraud_domain_pack(
                 "I will keep your line open and can freeze your card or bring in a specialist right away."
             ),
             handler=get_recent_transactions,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "simulate_delay_ms": {"type": "integer"},
+                },
+            },
         ),
         ToolSpec(
             name="freeze_card",
@@ -158,6 +165,12 @@ def build_fraud_domain_pack(
                 "to complete the freeze immediately."
             ),
             handler=freeze_card,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string"},
+                },
+            },
         ),
         ToolSpec(
             name="open_fraud_dispute",
@@ -170,6 +183,15 @@ def build_fraud_domain_pack(
                 "you with a specialist to finish filing without starting over."
             ),
             handler=open_fraud_dispute,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "merchant": {"type": "string"},
+                    "amount_usd": {"type": "number"},
+                    "tx_id": {"type": "string"},
+                },
+                "required": ["merchant", "amount_usd"],
+            },
         ),
         ToolSpec(
             name="request_replacement_card",
@@ -181,6 +203,12 @@ def build_fraud_domain_pack(
                 "Replacement ordering is temporarily slow. Let me have a specialist finalize shipment for you."
             ),
             handler=request_replacement_card,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "expedited": {"type": "boolean"},
+                },
+            },
         ),
         ToolSpec(
             name="send_segregated_payment_link",
@@ -193,6 +221,12 @@ def build_fraud_domain_pack(
                 "I can connect you to a specialist instead."
             ),
             handler=send_segregated_payment_link,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string"},
+                },
+            },
         ),
         ToolSpec(
             name="escalate_to_specialist",

@@ -48,8 +48,32 @@ class ErrorEvent(BaseModel):
     description: str = "unknown error"
 
 
+class InfoEvent(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    type: Literal["info"]
+    name: str = ""
+    value: Any = None
+
+
+class ConfigUpdatedEvent(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    type: Literal["config-updated"]
+    transcription_provider: str | None = Field(default=None, alias="transcriptionProvider")
+    tts_provider: str | None = Field(default=None, alias="ttsProvider")
+    voice: str | None = None
+    language: str | None = None
+
+
 InboundRelayEvent = Annotated[
-    SetupEvent | PromptEvent | InterruptEvent | DtmfEvent | ErrorEvent,
+    SetupEvent
+    | PromptEvent
+    | InterruptEvent
+    | DtmfEvent
+    | ErrorEvent
+    | InfoEvent
+    | ConfigUpdatedEvent,
     Field(discriminator="type"),
 ]
 

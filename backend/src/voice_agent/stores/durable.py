@@ -8,6 +8,7 @@ from typing import Any, Protocol
 import aiosqlite
 import asyncpg
 
+from voice_agent.security.credentials import hash_secret
 from voice_agent.security.redaction import PIIRedactor
 
 SEED_CUSTOMERS: list[dict[str, Any]] = [
@@ -17,8 +18,8 @@ SEED_CUSTOMERS: list[dict[str, Any]] = [
         "full_name": "Maya Lin",
         "card_last4": "4921",
         "card_status": "ACTIVE",
-        "pin": "4821",
-        "otp": "123456",
+        "pin": hash_secret("4821", "cust_maya_lin"),
+        "otp": hash_secret("123456", "cust_maya_lin"),
         "risk_tier": "STANDARD",
     },
     {
@@ -27,8 +28,8 @@ SEED_CUSTOMERS: list[dict[str, Any]] = [
         "full_name": "David Okafor",
         "card_last4": "8834",
         "card_status": "ACTIVE",
-        "pin": "4821",
-        "otp": "123456",
+        "pin": hash_secret("4821", "cust_david_okafor"),
+        "otp": hash_secret("123456", "cust_david_okafor"),
         "risk_tier": "STANDARD",
     },
     {
@@ -37,8 +38,8 @@ SEED_CUSTOMERS: list[dict[str, Any]] = [
         "full_name": "Elena Vance",
         "card_last4": "1047",
         "card_status": "ACTIVE",
-        "pin": "4821",
-        "otp": "123456",
+        "pin": hash_secret("4821", "cust_high_risk"),
+        "otp": hash_secret("123456", "cust_high_risk"),
         "risk_tier": "ELEVATED",
     },
 ]
@@ -153,6 +154,7 @@ CREATE TABLE IF NOT EXISTS disputes (
     merchant TEXT NOT NULL,
     amount_usd {float_type} NOT NULL,
     status TEXT NOT NULL,
+    idempotency_key TEXT UNIQUE,
     created_at TEXT NOT NULL
 );
 
@@ -347,7 +349,9 @@ def _new_dispute_record(
     merchant: str,
     amount_usd: float,
     tx_id: str | None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
+    key = idempotency_key or f"{call_sid}:{customer_id}:{merchant.lower()}:{amount_usd:.2f}"
     return {
         "dispute_id": f"DSP-{uuid.uuid4().hex[:8].upper()}",
         "call_sid": call_sid,
@@ -356,12 +360,13 @@ def _new_dispute_record(
         "merchant": merchant,
         "amount_usd": amount_usd,
         "status": "OPEN",
+        "idempotency_key": key,
         "created_at": _utcnow_iso(),
     }
 
 
 class DurableStore(Protocol):
-    async def init_schema(self) -> None: ...
+    async def init_schema(self, *, seed_demo: bool = True) -> None: ...
 
     async def upsert_call(self, call: dict[str, Any]) -> None: ...
 
@@ -412,6 +417,7 @@ class DurableStore(Protocol):
         merchant: str,
         amount_usd: float,
         tx_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def list_memory(self, caller_phone: str) -> list[dict[str, Any]]: ...
@@ -429,7 +435,12 @@ class DurableStore(Protocol):
     async def save_handoff(self, handoff: dict[str, Any]) -> None: ...
 
     async def update_handoff_status(
-        self, handoff_id: str, status: str, claimed_by: str | None = None
+        self,
+        handoff_id: str,
+        status: str,
+        claimed_by: str | None = None,
+        *,
+        allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None: ...
 
     async def list_handoffs(self) -> list[dict[str, Any]]: ...
@@ -459,9 +470,12 @@ class SQLiteDurableStore:
                 self._conn = conn
             return self._conn
 
-    async def init_schema(self) -> None:
+    async def init_schema(self, *, seed_demo: bool = True) -> None:
         conn = await self._get_conn()
         await conn.executescript(_SQLITE_SCHEMA)
+        if not seed_demo:
+            await conn.commit()
+            return
         for cust in SEED_CUSTOMERS:
             await conn.execute(
                 """
@@ -695,6 +709,18 @@ class SQLiteDurableStore:
 
     async def freeze_card(self, customer_id: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
+        existing = await (
+            await conn.execute(
+                "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = ?",
+                (customer_id,),
+            )
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["card_status"] == "FROZEN":
+            result = dict(existing)
+            result["already_frozen"] = True
+            return result
         await conn.execute(
             "UPDATE customers SET card_status = 'FROZEN' WHERE customer_id = ?",
             (customer_id,),
@@ -706,7 +732,11 @@ class SQLiteDurableStore:
                 (customer_id,),
             )
         ).fetchone()
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        result = dict(row)
+        result["already_frozen"] = False
+        return result
 
     async def create_dispute(
         self,
@@ -715,14 +745,27 @@ class SQLiteDurableStore:
         merchant: str,
         amount_usd: float,
         tx_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         conn = await self._get_conn()
-        dispute = _new_dispute_record(call_sid, customer_id, merchant, amount_usd, tx_id)
+        dispute = _new_dispute_record(
+            call_sid, customer_id, merchant, amount_usd, tx_id, idempotency_key
+        )
+        existing = await (
+            await conn.execute(
+                "SELECT * FROM disputes WHERE idempotency_key = ?",
+                (dispute["idempotency_key"],),
+            )
+        ).fetchone()
+        if existing is not None:
+            replay = dict(existing)
+            replay["idempotent_replay"] = True
+            return replay
         await conn.execute(
             """
             INSERT INTO disputes
-            (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 dispute["dispute_id"],
@@ -732,10 +775,12 @@ class SQLiteDurableStore:
                 dispute["merchant"],
                 dispute["amount_usd"],
                 dispute["status"],
+                dispute["idempotency_key"],
                 dispute["created_at"],
             ),
         )
         await conn.commit()
+        dispute["idempotent_replay"] = False
         return dispute
 
     async def list_memory(self, caller_phone: str) -> list[dict[str, Any]]:
@@ -818,21 +863,33 @@ class SQLiteDurableStore:
         await conn.commit()
 
     async def update_handoff_status(
-        self, handoff_id: str, status: str, claimed_by: str | None = None
+        self,
+        handoff_id: str,
+        status: str,
+        claimed_by: str | None = None,
+        *,
+        allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
         conn = await self._get_conn()
         now = _utcnow_iso()
+        where_clause = "WHERE handoff_id = ?"
+        params: list[Any] = [status]
+        set_clause = "status = ?, updated_at = ?"
         if claimed_by is not None:
-            await conn.execute(
-                "UPDATE handoffs SET status = ?, claimed_by = ?, updated_at = ? WHERE handoff_id = ?",
-                (status, claimed_by, now, handoff_id),
-            )
-        else:
-            await conn.execute(
-                "UPDATE handoffs SET status = ?, updated_at = ? WHERE handoff_id = ?",
-                (status, now, handoff_id),
-            )
+            set_clause = "status = ?, claimed_by = ?, updated_at = ?"
+            params.append(claimed_by)
+        params.append(now)
+        params.append(handoff_id)
+        if allowed_from_statuses:
+            placeholders = ", ".join("?" for _ in allowed_from_statuses)
+            where_clause += f" AND status IN ({placeholders})"
+            params.extend(allowed_from_statuses)
+        cursor = await conn.execute(
+            f"UPDATE handoffs SET {set_clause} {where_clause}", tuple(params)
+        )
         await conn.commit()
+        if cursor.rowcount == 0:
+            return None
         row = await (
             await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
         ).fetchone()
@@ -889,10 +946,12 @@ class PostgresDurableStore:
             self._pool = await asyncpg.create_pool(self._dsn, min_size=2, max_size=20)
         return self._pool
 
-    async def init_schema(self) -> None:
+    async def init_schema(self, *, seed_demo: bool = True) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             await conn.execute(_POSTGRES_SCHEMA)
+            if not seed_demo:
+                return
             for cust in SEED_CUSTOMERS:
                 await conn.execute(
                     """
@@ -1120,6 +1179,16 @@ class PostgresDurableStore:
     async def freeze_card(self, customer_id: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
+            existing = await conn.fetchrow(
+                "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = $1",
+                customer_id,
+            )
+            if existing is None:
+                return None
+            if existing["card_status"] == "FROZEN":
+                result = dict(existing)
+                result["already_frozen"] = True
+                return result
             await conn.execute(
                 "UPDATE customers SET card_status = 'FROZEN' WHERE customer_id = $1",
                 customer_id,
@@ -1128,7 +1197,11 @@ class PostgresDurableStore:
                 "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = $1",
                 customer_id,
             )
-            return dict(row) if row is not None else None
+            if row is None:
+                return None
+            result = dict(row)
+            result["already_frozen"] = False
+            return result
 
     async def create_dispute(
         self,
@@ -1137,15 +1210,26 @@ class PostgresDurableStore:
         merchant: str,
         amount_usd: float,
         tx_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         pool = await self._get_pool()
-        dispute = _new_dispute_record(call_sid, customer_id, merchant, amount_usd, tx_id)
+        dispute = _new_dispute_record(
+            call_sid, customer_id, merchant, amount_usd, tx_id, idempotency_key
+        )
         async with pool.acquire() as conn:
+            existing = await conn.fetchrow(
+                "SELECT * FROM disputes WHERE idempotency_key = $1",
+                dispute["idempotency_key"],
+            )
+            if existing is not None:
+                replay = dict(existing)
+                replay["idempotent_replay"] = True
+                return replay
             await conn.execute(
                 """
                 INSERT INTO disputes
-                (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, created_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
                 """,
                 dispute["dispute_id"],
                 dispute["call_sid"],
@@ -1154,8 +1238,10 @@ class PostgresDurableStore:
                 dispute["merchant"],
                 dispute["amount_usd"],
                 dispute["status"],
+                dispute["idempotency_key"],
                 dispute["created_at"],
             )
+        dispute["idempotent_replay"] = False
         return dispute
 
     async def list_memory(self, caller_phone: str) -> list[dict[str, Any]]:
@@ -1231,27 +1317,54 @@ class PostgresDurableStore:
             )
 
     async def update_handoff_status(
-        self, handoff_id: str, status: str, claimed_by: str | None = None
+        self,
+        handoff_id: str,
+        status: str,
+        claimed_by: str | None = None,
+        *,
+        allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
         pool = await self._get_pool()
         now = _utcnow_iso()
         async with pool.acquire() as conn:
             if claimed_by is not None:
-                await conn.execute(
-                    "UPDATE handoffs SET status = $1, claimed_by = $2, updated_at = $3 WHERE handoff_id = $4",
-                    status,
-                    claimed_by,
-                    now,
-                    handoff_id,
-                )
+                if allowed_from_statuses:
+                    row = await conn.fetchrow(
+                        "UPDATE handoffs SET status = $1, claimed_by = $2, updated_at = $3 "
+                        "WHERE handoff_id = $4 AND status = ANY($5::text[]) RETURNING *",
+                        status,
+                        claimed_by,
+                        now,
+                        handoff_id,
+                        list(allowed_from_statuses),
+                    )
+                else:
+                    row = await conn.fetchrow(
+                        "UPDATE handoffs SET status = $1, claimed_by = $2, updated_at = $3 "
+                        "WHERE handoff_id = $4 RETURNING *",
+                        status,
+                        claimed_by,
+                        now,
+                        handoff_id,
+                    )
             else:
-                await conn.execute(
-                    "UPDATE handoffs SET status = $1, updated_at = $2 WHERE handoff_id = $3",
-                    status,
-                    now,
-                    handoff_id,
-                )
-            row = await conn.fetchrow("SELECT * FROM handoffs WHERE handoff_id = $1", handoff_id)
+                if allowed_from_statuses:
+                    row = await conn.fetchrow(
+                        "UPDATE handoffs SET status = $1, updated_at = $2 "
+                        "WHERE handoff_id = $3 AND status = ANY($4::text[]) RETURNING *",
+                        status,
+                        now,
+                        handoff_id,
+                        list(allowed_from_statuses),
+                    )
+                else:
+                    row = await conn.fetchrow(
+                        "UPDATE handoffs SET status = $1, updated_at = $2 "
+                        "WHERE handoff_id = $3 RETURNING *",
+                        status,
+                        now,
+                        handoff_id,
+                    )
         return _map_handoff(row) if row is not None else None
 
     async def list_handoffs(self) -> list[dict[str, Any]]:

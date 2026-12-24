@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -9,6 +10,23 @@ from voice_agent.security.redaction import PIIRedactor
 from voice_agent.stores.durable import DurableStore
 
 logger = structlog.get_logger(__name__)
+
+
+def _matches_caller(conv: dict[str, Any], caller_phone: str, customer_id: str | None) -> bool:
+    raw_attrs = conv.get("attributes")
+    if not raw_attrs:
+        return False
+    try:
+        attrs = json.loads(raw_attrs) if isinstance(raw_attrs, str) else raw_attrs
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(attrs, dict):
+        return False
+    if customer_id and str(attrs.get("customer_id", "")) == customer_id:
+        return True
+    if caller_phone and str(attrs.get("caller_phone", "")) == caller_phone:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -113,7 +131,7 @@ class TwilioConversationMemoryClient:
                     "created_at": str(c.get("date_updated") or c.get("date_created") or ""),
                 }
                 for c in body.get("conversations", [])
-                if isinstance(c, dict)
+                if isinstance(c, dict) and _matches_caller(c, caller_phone, customer_id)
             ]
             local = await self._fallback.load_context(caller_phone, customer_id)
             return CallerMemoryContext(

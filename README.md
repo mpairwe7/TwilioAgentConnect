@@ -86,6 +86,13 @@ Set credentials in `backend/.env`:
 
 Point your Twilio Voice number webhook to `POST https://<your-domain>/twiml`.
 
+### Warm Handoff Specialist Conference Join
+When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`, placing the caller into an isolated `<Conference>` named `aegis-handoff-{handoff_id}` (and draining calls into unique `aegis-handoff-{CallSid}` or UUID rooms). Supervisors claiming a queued handoff via `POST /api/handoffs/{handoff_id}/claim` receive `conference_room` and `dial_status` so Twilio Flex/TaskRouter or an outbound specialist bridge can dial into that exact room; claiming twice returns HTTP `409 Conflict`.
+
+### Production Environment Variables
+- `APP_ENV=production` **requires** `OPERATOR_API_KEY` (server refuses to start without it; `/api/*` enforces constant-time `X-API-Key`, `/ws/ops` checks `?api_key=`). Demo customer seeds run only when `APP_ENV=local`.
+- Full TAC SDK mode requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_API_KEY`, and `TWILIO_API_SECRET` (otherwise the server operates cleanly in `twiml_only` mode).
+
 ## Cloud Blueprint
 
 Production deployment manifests live in `infra/aws/terraform/` (multi-AZ VPC, ALB `idle_timeout=3600`, ECS Fargate scaling on concurrent `ActiveConnectionCount`, ElastiCache Valkey, RDS PostgreSQL Multi-AZ, Lambda TwiML failover router, Secrets Manager) plus `backend/Dockerfile`, `frontend/Dockerfile`, and `docker-compose.yml`.

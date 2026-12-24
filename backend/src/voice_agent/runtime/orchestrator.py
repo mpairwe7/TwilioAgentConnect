@@ -6,15 +6,17 @@ from datetime import UTC, datetime
 from typing import Any
 
 from voice_agent.config import Settings
-from voice_agent.guardrails.fsm import CallStage, GuardrailEngine
+from voice_agent.guardrails.fsm import CallStage, GuardrailEngine, GuardrailState
 from voice_agent.handoff.manager import HandoffManager
 from voice_agent.llm.provider import StreamingLLMProvider
 from voice_agent.memory.conversation_memory import CallerMemoryContext, ConversationMemoryClient
 from voice_agent.ops.bus import OpsEventBus
 from voice_agent.protocol import (
+    ConfigUpdatedEvent,
     DtmfEvent,
     EndSessionMessage,
     ErrorEvent,
+    InfoEvent,
     InterruptEvent,
     OutboundRelayMessage,
     PromptEvent,
@@ -25,7 +27,8 @@ from voice_agent.security.redaction import PIIRedactor
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.stores.durable import DurableStore
 from voice_agent.stores.hot_state import HotStateStore
-from voice_agent.tools.runner import TimeoutToolRunner, ToolSpec
+from voice_agent.telemetry.tracing import span_context
+from voice_agent.tools.runner import TimeoutToolRunner, ToolSpec, export_tool_schemas
 
 SendMessageCallback = Callable[[OutboundRelayMessage], Awaitable[None]]
 
@@ -146,6 +149,8 @@ class TurnOrchestrator:
                 "status": self._status,
                 "identity_verified": self.guardrails.state.identity_verified,
                 "dtmf_buffer_len": len(self._dtmf_buffer),
+                "guardrail": self.guardrails.state.model_dump(),
+                "executed_actions": list(self._executed_actions),
             },
             ttl_seconds=self._settings.session_ttl_seconds,
         )
@@ -163,6 +168,68 @@ class TurnOrchestrator:
         setup_wire = event.model_dump(by_alias=True)
         setup_wire["from"] = self.caller_masked
         await self._durable.append_wire_frame(self.call_sid, "inbound", "setup", setup_wire)
+
+        existing_session = await self._hot_state.get_session(event.call_sid)
+        if (
+            existing_session is not None
+            and existing_session.get("status") == "LIVE"
+            and isinstance(existing_session.get("guardrail"), dict)
+        ):
+            self.guardrails = GuardrailEngine(
+                GuardrailState.model_validate(existing_session["guardrail"])
+            )
+            self._executed_actions = [str(a) for a in existing_session.get("executed_actions", [])]
+            self.customer = await self._durable.get_customer_by_phone(self.caller_phone)
+            self.memory_context = await self._memory.load_context(
+                self.caller_phone,
+                customer_id=self.customer["customer_id"] if self.customer else None,
+            )
+            prior = await self._durable.get_call_detail(event.call_sid)
+            if prior is not None:
+                self._history = [
+                    {"role": str(t["role"]), "content": str(t["content"])}
+                    for t in prior.get("turns", [])
+                ]
+                self.active_turn_id = max(
+                    (int(t["turn_id"]) for t in prior.get("turns", [])),
+                    default=0,
+                )
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "SESSION_RECOVERED",
+                "INFO",
+                "Restored active session state after WebSocket reconnect.",
+                metadata={
+                    "stage": self.guardrails.state.stage.value,
+                    "identity_verified": self.guardrails.state.identity_verified,
+                    "restored_turns": len(self._history),
+                },
+            )
+            self.active_turn_id += 1
+            reconnect_greeting = (
+                "Welcome back—I still have your verified session right where we left off. "
+                "How would you like to continue?"
+                if self.guardrails.state.identity_verified
+                else "Welcome back—we are reconnected. Please continue or enter your four-digit PIN."
+            )
+            self._history.append({"role": "assistant", "content": reconnect_greeting})
+            await self._durable.append_turn(
+                self.call_sid,
+                self.active_turn_id,
+                "assistant",
+                reconnect_greeting,
+                latency={
+                    "guardrail_ms": 0.4,
+                    "llm_ttft_ms": 0.0,
+                    "tool_ms": 0.0,
+                    "total_ms": 0.4,
+                    "filler_emitted": False,
+                },
+            )
+            self._persisted_assistant_turns.add(self.active_turn_id)
+            await self._persist_call_state()
+            await self._emit_token(self.active_turn_id, reconnect_greeting, last=True)
+            return
 
         rate_key = hashlib.sha256(self.caller_phone.encode("utf-8")).hexdigest()[:16]
         rate_count = await self._hot_state.increment_rate_limit(rate_key, window_seconds=60)
@@ -216,16 +283,15 @@ class TurnOrchestrator:
             },
         )
         self._persisted_assistant_turns.add(self.active_turn_id)
-        emitted = await self._emit_token(self.active_turn_id, greeting, last=True)
-        if emitted:
-            self.guardrails.record_disclosure_spoken()
-            await self._durable.append_audit_event(
-                self.call_sid,
-                "DISCLOSURE_SPOKEN",
-                "INFO",
-                "Mandatory recorded-call fraud protection disclosure delivered.",
-            )
+        self.guardrails.record_disclosure_spoken()
+        await self._durable.append_audit_event(
+            self.call_sid,
+            "DISCLOSURE_SPOKEN",
+            "INFO",
+            "Mandatory recorded-call fraud protection disclosure delivered.",
+        )
         await self._persist_call_state()
+        await self._emit_token(self.active_turn_id, greeting, last=True)
 
     def _build_opening_greeting(self) -> str:
         if self.customer and self.memory_context.entries:
@@ -278,17 +344,26 @@ class TurnOrchestrator:
                 },
             )
             self._persisted_assistant_turns.add(interrupted_turn)
-        await self._durable.append_audit_event(
-            self.call_sid,
-            "BARGE_IN",
-            "INFO",
-            f"Caller interrupted turn {interrupted_turn} at {event.duration_until_interrupt_ms} ms.",
-            metadata={
-                "turn_id": interrupted_turn,
-                "utterance_until_interrupt": heard,
-                "duration_ms": event.duration_until_interrupt_ms,
+        with span_context(
+            "barge_in",
+            {
+                "gen_ai.operation.name": "barge_in",
+                "gen_ai.conversation.id": self.call_sid,
+                "voice.barge_in": True,
+                "voice.interrupt_duration_ms": event.duration_until_interrupt_ms,
             },
-        )
+        ):
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "BARGE_IN",
+                "INFO",
+                f"Caller interrupted turn {interrupted_turn} at {event.duration_until_interrupt_ms} ms.",
+                metadata={
+                    "turn_id": interrupted_turn,
+                    "utterance_until_interrupt": heard,
+                    "duration_ms": event.duration_until_interrupt_ms,
+                },
+            )
         await self._ops.publish(
             "barge_in",
             {
@@ -446,108 +521,178 @@ class TurnOrchestrator:
             tool_events: list[dict[str, Any]] = []
             pending_handoff_reason: str | None = None
 
-            async for chunk in self._llm.stream_turn(
-                system_prompt=f"{_SYSTEM_PROMPT}\nPrior context:\n{self.memory_context.prompt_summary()}",
-                history=self._history[:-1],
-                user_text=safe_prompt,
-                verified=self.guardrails.state.identity_verified,
-                custom_parameters=self.custom_parameters,
-            ):
+            with span_context(
+                "invoke_agent",
+                {
+                    "gen_ai.operation.name": "invoke_agent",
+                    "gen_ai.agent.name": "aegis-fraud-concierge",
+                    "gen_ai.conversation.id": self.call_sid,
+                },
+            ) as agent_span:
+                tool_schemas = export_tool_schemas(self._tools)
+                try:
+                    async with asyncio.timeout(self._settings.llm_turn_timeout_seconds):
+                        with span_context(
+                            "chat",
+                            {
+                                "gen_ai.operation.name": "chat",
+                                "gen_ai.provider.name": self._llm.name,
+                                "gen_ai.conversation.id": self.call_sid,
+                            },
+                        ):
+                            async for chunk in self._llm.stream_turn(
+                                system_prompt=f"{_SYSTEM_PROMPT}\nPrior context:\n{self.memory_context.prompt_summary()}",
+                                history=self._history[:-1],
+                                user_text=safe_prompt,
+                                verified=self.guardrails.state.identity_verified,
+                                custom_parameters=self.custom_parameters,
+                                tool_schemas=tool_schemas,
+                            ):
+                                if turn_id != self.active_turn_id or self._closed:
+                                    return
+
+                                if chunk.type == "token" and chunk.text:
+                                    if first_token_ms is None:
+                                        first_token_ms = round(
+                                            (time.perf_counter() - turn_started) * 1000, 2
+                                        )
+                                    safe_chunk = PIIRedactor.redact(chunk.text).text
+                                    collected_text.append(safe_chunk)
+                                    emitted = await self._emit_token(
+                                        turn_id, safe_chunk, last=False
+                                    )
+                                    if not emitted:
+                                        return
+
+                                elif chunk.type == "tool_call" and chunk.tool_name:
+                                    spec = self._tools.get(chunk.tool_name)
+                                    if spec is None:
+                                        continue
+
+                                    async def _emit_filler(
+                                        phrase: str, tool_name: str = spec.name
+                                    ) -> None:
+                                        nonlocal filler_emitted, first_token_ms
+                                        if turn_id != self.active_turn_id or self._closed:
+                                            return
+                                        filler_emitted = True
+                                        if first_token_ms is None:
+                                            first_token_ms = round(
+                                                (time.perf_counter() - turn_started) * 1000, 2
+                                            )
+                                        collected_text.append(f"{phrase} ")
+                                        await self._emit_token(turn_id, f"{phrase} ", last=False)
+                                        await self._durable.append_audit_event(
+                                            self.call_sid,
+                                            "FILLER_EMITTED",
+                                            "INFO",
+                                            f"Spoken filler emitted while waiting on {tool_name}.",
+                                            metadata={"tool": tool_name, "filler": phrase},
+                                        )
+
+                                    with span_context(
+                                        "execute_tool",
+                                        {
+                                            "gen_ai.operation.name": "execute_tool",
+                                            "gen_ai.tool.name": spec.name,
+                                            "gen_ai.conversation.id": self.call_sid,
+                                        },
+                                    ) as tool_span:
+                                        outcome = await self._tool_runner.execute(
+                                            spec=spec,
+                                            args=chunk.tool_args,
+                                            context={
+                                                "call_sid": self.call_sid,
+                                                "caller_phone": self.caller_phone,
+                                                "customer_id": (
+                                                    self.customer["customer_id"]
+                                                    if self.customer
+                                                    else None
+                                                ),
+                                            },
+                                            guardrails=self.guardrails,
+                                            emit_filler=_emit_filler,
+                                        )
+                                        tool_span.set_attribute(
+                                            "aegis.policy.code", outcome.policy_code
+                                        )
+                                        tool_span.set_attribute(
+                                            "aegis.tool.timed_out", outcome.timed_out
+                                        )
+                                    tool_ms = round(tool_ms + outcome.duration_ms, 2)
+                                    filler_emitted = filler_emitted or outcome.filler_emitted
+                                    tool_events.append(
+                                        {
+                                            "tool_name": outcome.tool_name,
+                                            "ok": outcome.ok,
+                                            "policy_code": outcome.policy_code,
+                                            "duration_ms": outcome.duration_ms,
+                                            "filler_emitted": outcome.filler_emitted,
+                                            "timed_out": outcome.timed_out,
+                                        }
+                                    )
+
+                                    severity = (
+                                        "INFO"
+                                        if outcome.ok
+                                        else ("ERROR" if outcome.timed_out else "WARN")
+                                    )
+                                    await self._durable.append_audit_event(
+                                        self.call_sid,
+                                        outcome.policy_code,
+                                        severity,
+                                        f"Tool {outcome.tool_name}: {outcome.policy_code} ({outcome.duration_ms} ms).",
+                                        metadata=tool_events[-1],
+                                    )
+                                    if outcome.ok:
+                                        self._executed_actions.append(
+                                            f"{outcome.tool_name} succeeded"
+                                        )
+                                    elif outcome.timed_out:
+                                        self._executed_actions.append(
+                                            f"{outcome.tool_name} timed out"
+                                        )
+
+                                    safe_reply = PIIRedactor.redact(outcome.spoken_response).text
+                                    if first_token_ms is None:
+                                        first_token_ms = round(
+                                            (time.perf_counter() - turn_started) * 1000, 2
+                                        )
+                                    collected_text.append(safe_reply)
+                                    emitted = await self._emit_token(
+                                        turn_id, safe_reply, last=False
+                                    )
+                                    if not emitted:
+                                        return
+
+                                    if outcome.requires_handoff:
+                                        if outcome.policy_code == "ESCALATION_REQUIRED":
+                                            pending_handoff_reason = (
+                                                "high_value_dispute"
+                                                if outcome.tool_name == "open_fraud_dispute"
+                                                else "high_risk_account_takeover"
+                                            )
+                                        else:
+                                            pending_handoff_reason = "caller_requested_human"
+                except TimeoutError:
+                    await self._durable.append_audit_event(
+                        self.call_sid,
+                        "LLM_TIMEOUT",
+                        "ERROR",
+                        f"LLM stream exceeded {self._settings.llm_turn_timeout_seconds}s budget; transferring caller.",
+                    )
+                    await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
+                    return
+
                 if turn_id != self.active_turn_id or self._closed:
                     return
 
-                if chunk.type == "token" and chunk.text:
-                    if first_token_ms is None:
-                        first_token_ms = round((time.perf_counter() - turn_started) * 1000, 2)
-                    safe_chunk = PIIRedactor.redact(chunk.text).text
-                    collected_text.append(safe_chunk)
-                    emitted = await self._emit_token(turn_id, safe_chunk, last=False)
-                    if not emitted:
-                        return
-
-                elif chunk.type == "tool_call" and chunk.tool_name:
-                    spec = self._tools.get(chunk.tool_name)
-                    if spec is None:
-                        continue
-
-                    async def _emit_filler(phrase: str, tool_name: str = spec.name) -> None:
-                        nonlocal filler_emitted, first_token_ms
-                        if turn_id != self.active_turn_id or self._closed:
-                            return
-                        filler_emitted = True
-                        if first_token_ms is None:
-                            first_token_ms = round((time.perf_counter() - turn_started) * 1000, 2)
-                        collected_text.append(f"{phrase} ")
-                        await self._emit_token(turn_id, f"{phrase} ", last=False)
-                        await self._durable.append_audit_event(
-                            self.call_sid,
-                            "FILLER_EMITTED",
-                            "INFO",
-                            f"Spoken filler emitted while waiting on {tool_name}.",
-                            metadata={"tool": tool_name, "filler": phrase},
-                        )
-
-                    outcome = await self._tool_runner.execute(
-                        spec=spec,
-                        args=chunk.tool_args,
-                        context={
-                            "call_sid": self.call_sid,
-                            "caller_phone": self.caller_phone,
-                            "customer_id": self.customer["customer_id"] if self.customer else None,
-                        },
-                        guardrails=self.guardrails,
-                        emit_filler=_emit_filler,
-                    )
-                    tool_ms = round(tool_ms + outcome.duration_ms, 2)
-                    filler_emitted = filler_emitted or outcome.filler_emitted
-                    tool_events.append(
-                        {
-                            "tool_name": outcome.tool_name,
-                            "ok": outcome.ok,
-                            "policy_code": outcome.policy_code,
-                            "duration_ms": outcome.duration_ms,
-                            "filler_emitted": outcome.filler_emitted,
-                            "timed_out": outcome.timed_out,
-                        }
-                    )
-
-                    severity = "INFO" if outcome.ok else ("ERROR" if outcome.timed_out else "WARN")
-                    await self._durable.append_audit_event(
-                        self.call_sid,
-                        outcome.policy_code,
-                        severity,
-                        f"Tool {outcome.tool_name}: {outcome.policy_code} ({outcome.duration_ms} ms).",
-                        metadata=tool_events[-1],
-                    )
-                    if outcome.ok:
-                        self._executed_actions.append(f"{outcome.tool_name} succeeded")
-                    elif outcome.timed_out:
-                        self._executed_actions.append(f"{outcome.tool_name} timed out")
-
-                    safe_reply = PIIRedactor.redact(outcome.spoken_response).text
-                    if first_token_ms is None:
-                        first_token_ms = round((time.perf_counter() - turn_started) * 1000, 2)
-                    collected_text.append(safe_reply)
-                    emitted = await self._emit_token(turn_id, safe_reply, last=False)
-                    if not emitted:
-                        return
-
-                    if outcome.requires_handoff:
-                        if outcome.policy_code == "ESCALATION_REQUIRED":
-                            pending_handoff_reason = (
-                                "high_value_dispute"
-                                if outcome.tool_name == "open_fraud_dispute"
-                                else "high_risk_account_takeover"
-                            )
-                        else:
-                            pending_handoff_reason = "caller_requested_human"
-
-            if turn_id != self.active_turn_id or self._closed:
-                return
-
-            total_ms = round((time.perf_counter() - turn_started) * 1000, 2)
-            final_ttft = first_token_ms if first_token_ms is not None else total_ms
-            self._ttft_samples.append(final_ttft)
+                total_ms = round((time.perf_counter() - turn_started) * 1000, 2)
+                final_ttft = first_token_ms if first_token_ms is not None else total_ms
+                agent_span.set_attribute("voice.ttft_ms", final_ttft)
+                agent_span.set_attribute("voice.pipeline.latency_ms", total_ms)
+                agent_span.set_attribute("voice.filler_emitted", filler_emitted)
+                self._ttft_samples.append(final_ttft)
 
             full_reply = "".join(collected_text).strip()
             self._history.append({"role": "assistant", "content": full_reply})
@@ -595,6 +740,33 @@ class TurnOrchestrator:
             )
             await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
 
+    async def handle_info(self, event: InfoEvent) -> None:
+        await self._durable.append_wire_frame(
+            self.call_sid, "inbound", "info", event.model_dump(by_alias=True)
+        )
+        await self._durable.append_audit_event(
+            self.call_sid,
+            "RELAY_INFO",
+            "INFO",
+            f"ConversationRelay info event: {event.name or 'unnamed'}.",
+            metadata={"name": event.name},
+        )
+
+    async def handle_config_updated(self, event: ConfigUpdatedEvent) -> None:
+        payload = event.model_dump(by_alias=True, exclude_none=True)
+        await self._durable.append_wire_frame(self.call_sid, "inbound", "config-updated", payload)
+        await self._durable.append_audit_event(
+            self.call_sid,
+            "PROVIDER_FAILOVER",
+            "WARN",
+            "ConversationRelay switched speech provider cleanly mid-call.",
+            metadata=payload,
+        )
+        await self._ops.publish(
+            "provider_failover",
+            {"call_sid": self.call_sid, **payload},
+        )
+
     async def handle_error(self, event: ErrorEvent) -> None:
         await self._durable.append_wire_frame(
             self.call_sid, "inbound", "error", event.model_dump(by_alias=True)
@@ -634,14 +806,30 @@ class TurnOrchestrator:
         except Exception:
             pass
         await self._persist_call_state(ended=True)
+        await self._hot_state.delete_session(self.call_sid)
         self._closed = True
 
-    async def close(self) -> None:
+    async def close(self, *, terminal: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
         await self.cancel_active_turn()
         if self.call_sid:
+            if not terminal and self._status == "LIVE":
+                await self._hot_state.save_session(
+                    self.call_sid,
+                    {
+                        "call_sid": self.call_sid,
+                        "stage": self.guardrails.state.stage.value,
+                        "status": "LIVE",
+                        "identity_verified": self.guardrails.state.identity_verified,
+                        "dtmf_buffer_len": len(self._dtmf_buffer),
+                        "guardrail": self.guardrails.state.model_dump(),
+                        "executed_actions": list(self._executed_actions),
+                    },
+                    ttl_seconds=120,
+                )
+                return
             if self.guardrails.state.stage not in (
                 CallStage.HANDOFF_REQUESTED,
                 CallStage.HANDOFF_IN_PROGRESS,

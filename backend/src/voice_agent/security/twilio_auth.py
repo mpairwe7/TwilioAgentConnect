@@ -1,3 +1,5 @@
+import hmac
+
 from fastapi import HTTPException, Request, WebSocket, status
 from twilio.request_validator import RequestValidator
 
@@ -56,11 +58,17 @@ def verify_twilio_websocket(websocket: WebSocket, settings: Settings) -> bool:
 
 
 def verify_operator_api_key(request: Request) -> None:
-    expected = request.app.state.settings.operator_api_key
+    settings: Settings = request.app.state.settings
+    expected = settings.operator_api_key
     if not expected:
+        if settings.app_env != "local":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="OPERATOR_API_KEY must be configured outside local environment.",
+            )
         return
     provided = request.headers.get("X-API-Key", "")
-    if provided != expected:
+    if not hmac.compare_digest(provided, expected):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing or invalid operator API key.",
