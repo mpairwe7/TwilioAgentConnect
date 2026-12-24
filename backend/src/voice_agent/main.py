@@ -1,0 +1,211 @@
+"""FastAPI entrypoint for Aegis Voice TAC + ConversationRelay runtime."""
+
+from __future__ import annotations
+
+import json
+import signal
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from voice_agent.api.routes import router as api_router
+from voice_agent.config import Settings
+from voice_agent.handoff.manager import HandoffManager
+from voice_agent.llm.provider import create_llm_provider
+from voice_agent.memory.conversation_memory import create_memory_client
+from voice_agent.ops.bus import OpsEventBus
+from voice_agent.protocol import (
+    DtmfEvent,
+    ErrorEvent,
+    InterruptEvent,
+    OutboundRelayMessage,
+    PromptEvent,
+    SetupEvent,
+    parse_inbound_event,
+)
+from voice_agent.runtime.drain import DrainController
+from voice_agent.runtime.orchestrator import TurnOrchestrator
+from voice_agent.security.twilio_auth import verify_twilio_request
+from voice_agent.services.twilio_trust import CallerTrustService
+from voice_agent.stores.durable import create_durable_store
+from voice_agent.stores.hot_state import create_hot_state_store
+from voice_agent.tac_bridge import TACIntegration
+from voice_agent.tools.fraud_pack import build_fraud_domain_pack
+from voice_agent.tools.runner import TimeoutToolRunner
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    cfg = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        durable = create_durable_store(cfg.database_url)
+        hot_state = create_hot_state_store(cfg.redis_url)
+        await durable.init_schema()
+        memory = create_memory_client(cfg, durable)
+        trust = CallerTrustService(cfg)
+        llm = create_llm_provider(cfg)
+        ops_bus = OpsEventBus()
+        drain = DrainController()
+        tac_integration = TACIntegration(cfg)
+        handoff_manager = HandoffManager(durable, ops_bus)
+        tool_runner = TimeoutToolRunner(
+            filler_delay_ms=cfg.tool_filler_delay_ms,
+            default_timeout_ms=cfg.tool_timeout_ms,
+        )
+        tools = build_fraud_domain_pack(
+            durable=durable,
+            memory=memory,
+            default_timeout_ms=cfg.tool_timeout_ms,
+        )
+
+        app.state.settings = cfg
+        app.state.durable = durable
+        app.state.hot_state = hot_state
+        app.state.memory = memory
+        app.state.trust = trust
+        app.state.llm = llm
+        app.state.ops_bus = ops_bus
+        app.state.drain = drain
+        app.state.tac_integration = tac_integration
+        app.state.handoff_manager = handoff_manager
+        app.state.tool_runner = tool_runner
+        app.state.tools = tools
+
+        def _handle_sigterm(*_: Any) -> None:
+            drain.start_drain()
+
+        try:
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+        except ValueError:
+            pass
+
+        try:
+            yield
+        finally:
+            await drain.wait_or_handoff(timeout_seconds=min(cfg.drain_timeout_seconds, 2))
+            await hot_state.close()
+            await durable.close()
+
+    app = FastAPI(
+        title="Aegis Voice — Twilio Agent Connect Runtime",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(api_router)
+
+    @app.get("/health/live")
+    async def health_live() -> dict[str, str]:
+        return {"status": "alive"}
+
+    @app.get("/health/ready")
+    async def health_ready(request: Request) -> JSONResponse:
+        drain: DrainController = request.app.state.drain
+        if drain.is_draining:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "draining", "active_calls": drain.active_count},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "ready", "active_calls": drain.active_count},
+        )
+
+    @app.post("/twiml")
+    async def twiml_voice_webhook(request: Request) -> Response:
+        await verify_twilio_request(request, request.app.state.settings)
+        drain: DrainController = request.app.state.drain
+        if drain.is_draining:
+            fallback_xml = HandoffManager.build_conference_twiml(
+                json.dumps({"handoff_id": "node-drain-overflow"})
+            )
+            return Response(content=fallback_xml, media_type="application/xml")
+        twiml_xml = request.app.state.tac_integration.build_conversation_relay_twiml()
+        return Response(content=twiml_xml, media_type="application/xml")
+
+    @app.post("/webhooks/handoff")
+    async def handoff_action_webhook(request: Request) -> Response:
+        await verify_twilio_request(request, request.app.state.settings)
+        form = await request.form()
+        handoff_data_raw = str(form.get("HandoffData", "{}"))
+        twiml = HandoffManager.build_conference_twiml(handoff_data_raw)
+        return Response(content=twiml, media_type="application/xml")
+
+    @app.websocket("/ws/ops")
+    async def ops_websocket(websocket: WebSocket) -> None:
+        ops_bus: OpsEventBus = websocket.app.state.ops_bus
+        await ops_bus.connect(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await ops_bus.disconnect(websocket)
+
+    @app.websocket("/ws/conversation-relay")
+    async def conversation_relay_websocket(websocket: WebSocket) -> None:
+        await websocket.accept()
+        state = websocket.app.state
+
+        async def _send_message(msg: OutboundRelayMessage) -> None:
+            await websocket.send_json(msg.model_dump(by_alias=True))
+
+        orchestrator = TurnOrchestrator(
+            settings=state.settings,
+            hot_state=state.hot_state,
+            durable=state.durable,
+            memory=state.memory,
+            trust=state.trust,
+            llm=state.llm,
+            tool_runner=state.tool_runner,
+            tools=state.tools,
+            handoff_manager=state.handoff_manager,
+            ops_bus=state.ops_bus,
+            send_fn=_send_message,
+        )
+
+        registered_sid: str | None = None
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                payload = json.loads(raw_text)
+                event = parse_inbound_event(payload)
+
+                if isinstance(event, SetupEvent):
+                    await orchestrator.handle_setup(event)
+                    registered_sid = event.call_sid
+                    state.drain.register(
+                        registered_sid,
+                        lambda: orchestrator.trigger_warm_handoff("supervisor_takeover"),
+                    )
+                elif isinstance(event, PromptEvent):
+                    await orchestrator.handle_prompt(event)
+                elif isinstance(event, InterruptEvent):
+                    await orchestrator.handle_interrupt(event)
+                elif isinstance(event, DtmfEvent):
+                    await orchestrator.handle_dtmf(event)
+                elif isinstance(event, ErrorEvent):
+                    await orchestrator.handle_error(event)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            if orchestrator.call_sid:
+                await orchestrator.trigger_warm_handoff("runtime_error", urgency="HIGH")
+        finally:
+            if registered_sid:
+                state.drain.unregister(registered_sid)
+            await orchestrator.close()
+
+    return app
