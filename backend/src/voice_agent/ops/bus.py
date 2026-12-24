@@ -17,6 +17,8 @@ class SubscriberSocket(Protocol):
 
     async def send_json(self, data: Any) -> None: ...
 
+    async def close(self, code: int = 1000) -> None: ...
+
 
 class OpsEventBus:
     def __init__(self, send_timeout_seconds: float = 0.5, redis_url: str = "") -> None:
@@ -115,6 +117,10 @@ class OpsEventBus:
         except Exception:
             return False
 
+    async def _close_bounded(self, ws: SubscriberSocket) -> None:
+        with suppress(Exception):
+            await asyncio.wait_for(ws.close(code=1011), timeout=self._send_timeout)
+
     async def _deliver_local(self, message: dict[str, Any]) -> None:
         async with self._lock:
             targets = list(self._subscribers)
@@ -129,6 +135,10 @@ class OpsEventBus:
             async with self._lock:
                 for ws in stale:
                     self._subscribers.discard(ws)
+            await asyncio.gather(
+                *(self._close_bounded(ws) for ws in stale),
+                return_exceptions=False,
+            )
 
     async def publish(self, event_type: str, payload: dict[str, Any]) -> None:
         message = {

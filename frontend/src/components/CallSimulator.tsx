@@ -189,13 +189,13 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
           </div>
           <button
             type="button"
-            disabled={!sim.connected || !sim.streaming}
+            disabled={!sim.connected || !sim.canInterrupt}
             onClick={() => sim.sendInterrupt()}
             className="ops-transition inline-flex items-center gap-1.5 rounded-[6px] border px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
             style={{
-              backgroundColor: sim.streaming ? "var(--warn-tint)" : "var(--bg-rail)",
-              borderColor: sim.streaming ? "var(--warn-border)" : "var(--border-rule)",
-              color: sim.streaming ? "var(--warn)" : "var(--text-secondary)",
+              backgroundColor: sim.canInterrupt ? "var(--warn-tint)" : "var(--bg-rail)",
+              borderColor: sim.canInterrupt ? "var(--warn-border)" : "var(--border-rule)",
+              color: sim.canInterrupt ? "var(--warn)" : "var(--text-secondary)",
             }}
           >
             <Scissors className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />

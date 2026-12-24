@@ -67,8 +67,10 @@ services:
     environment:
       BACKEND_INTERNAL_URL: http://backend:8000
       OPERATOR_API_KEY: ${OPERATOR_API_KEY:-local-compose-change-me}
+      CONSOLE_AUTH_TOKEN: ${CONSOLE_AUTH_TOKEN:-}
+      OPS_PROXY_TRUST_UPSTREAM_AUTH: ${OPS_PROXY_TRUST_UPSTREAM_AUTH:-false}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - backend
 

@@ -713,7 +713,7 @@ class TurnOrchestrator:
                                     if outcome.requires_handoff:
                                         if outcome.policy_code == "POLICY_DENIED":
                                             pending_handoff_reason = (
-                                                self.guardrails.state.handoff_reason
+                                                self.guardrails.state.handoff_reason_code
                                                 or "high_risk_account_takeover"
                                             )
                                         elif outcome.timed_out:

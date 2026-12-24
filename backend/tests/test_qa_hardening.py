@@ -713,11 +713,17 @@ async def test_drain_bounds_stalled_handoff_and_remote_bus_dispatch() -> None:
     received: list[dict[str, Any]] = []
 
     class _FakeWS:
+        def __init__(self) -> None:
+            self.closed_codes: list[int] = []
+
         async def accept(self) -> None:
             return None
 
         async def send_json(self, msg: dict[str, Any]) -> None:
             received.append(msg)
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed_codes.append(code)
 
     bus = OpsEventBus()
     await bus.connect(_FakeWS())
@@ -751,3 +757,136 @@ def test_ops_ws_ticket_single_use_auth() -> None:
             with client.websocket_connect(f"/ws/ops?ticket={ticket}"):
                 pass
         assert exc_info.value.code == 1008
+
+
+async def test_interrupted_high_value_dispute_preserves_exact_reason_code() -> None:
+    from voice_agent.handoff.manager import HandoffManager
+    from voice_agent.llm.provider import DeterministicMockLLMProvider
+    from voice_agent.memory.conversation_memory import LocalCanonicalMemoryClient
+    from voice_agent.ops.bus import OpsEventBus
+    from voice_agent.protocol import OutboundRelayMessage, PromptEvent, SetupEvent
+    from voice_agent.runtime.orchestrator import TurnOrchestrator
+    from voice_agent.services.twilio_trust import CallerTrustService
+    from voice_agent.stores.durable import SQLiteDurableStore
+    from voice_agent.stores.hot_state import InMemoryHotStateStore
+    from voice_agent.tools.fraud_pack import build_fraud_domain_pack
+    from voice_agent.tools.runner import TimeoutToolRunner
+
+    cfg = Settings(database_url="sqlite:///:memory:", llm_provider="mock")
+    durable = SQLiteDurableStore(":memory:")
+    await durable.init_schema(seed_demo=True)
+    mem = LocalCanonicalMemoryClient(durable)
+    bus = OpsEventBus()
+    emitted: list[OutboundRelayMessage] = []
+
+    async def _capture(msg: OutboundRelayMessage) -> None:
+        emitted.append(msg)
+
+    orch = TurnOrchestrator(
+        settings=cfg,
+        hot_state=InMemoryHotStateStore(),
+        durable=durable,
+        memory=mem,
+        trust=CallerTrustService(cfg),
+        llm=DeterministicMockLLMProvider(),
+        tool_runner=TimeoutToolRunner(),
+        tools=build_fraud_domain_pack(durable, mem),
+        handoff_manager=HandoffManager(durable, bus),
+        ops_bus=bus,
+        send_fn=_capture,
+    )
+    await orch.handle_setup(
+        SetupEvent(
+            type="setup",
+            sessionId="SES_IHVD",
+            callSid="CA_INT_HVD",
+            **{"from": "+15550100100", "to": "+18005550199"},
+        )
+    )
+    orch.guardrails.submit_verification_attempt(True, "dtmf_pin")
+    orch.guardrails.request_handoff(
+        reason_code="high_value_dispute",
+        summary="Dispute of $4,200.00 exceeds automated authority limit.",
+    )
+    await orch.handle_prompt(
+        PromptEvent(type="prompt", voicePrompt="Okay dispute $1,200 instead", last=True)
+    )
+    assert orch._active_task is not None
+    await orch._active_task
+    end_msgs = [m for m in emitted if m.type == "end"]
+    assert len(end_msgs) == 1
+    packet = json.loads(end_msgs[0].handoff_data)
+    assert packet["reason_code"] == "high_value_dispute"
+    assert "$2,500" in packet["recommended_next_step"]
+    await durable.close()
+
+
+async def test_ops_bus_closes_stalled_subscriber_socket() -> None:
+    from voice_agent.ops.bus import OpsEventBus
+
+    class _StalledWS:
+        def __init__(self) -> None:
+            self.closed_codes: list[int] = []
+
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, data: Any) -> None:
+            await asyncio.sleep(5)
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed_codes.append(code)
+
+    stalled = _StalledWS()
+    bus = OpsEventBus(send_timeout_seconds=0.05)
+    await bus.connect(stalled)
+    await bus.publish("call_updated", {"call_sid": "CA_1"})
+    assert bus.subscriber_count == 0
+    assert stalled.closed_codes == [1011]
+
+
+def test_non_local_twilio_creds_require_signature_validation_and_pending_drain_slot() -> None:
+    import pytest
+
+    with pytest.raises(RuntimeError, match="TWILIO_VALIDATE_SIGNATURE"):
+        with TestClient(
+            create_app(
+                Settings(
+                    app_env="staging",
+                    database_url="sqlite:///:memory:",
+                    operator_api_key="op-key",
+                    twilio_account_sid="AC123",
+                    twilio_auth_token="tok",
+                    twilio_validate_signature=False,
+                )
+            )
+        ):
+            pass
+
+    validated_app = create_app(
+        Settings(
+            app_env="staging",
+            database_url="sqlite:///:memory:",
+            operator_api_key="op-key",
+            twilio_account_sid="AC123",
+            twilio_auth_token="tok",
+            twilio_validate_signature=True,
+        )
+    )
+    with TestClient(validated_app) as client:
+        assert client.get("/health/live").status_code == 200
+
+    sim_app = create_app(
+        Settings(
+            app_env="staging",
+            database_url="sqlite:///:memory:",
+            operator_api_key="op-key",
+            twilio_account_sid="",
+            twilio_auth_token="",
+            twilio_validate_signature=False,
+        )
+    )
+    with TestClient(sim_app) as client:
+        with client.websocket_connect("/ws/conversation-relay"):
+            assert sim_app.state.drain.active_count == 1
+        assert sim_app.state.drain.active_count == 0

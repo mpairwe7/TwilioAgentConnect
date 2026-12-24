@@ -89,6 +89,9 @@ export default function CommandCenterPage() {
   }, [statusFilter]);
 
   const refreshCallDetail = useCallback(async (callSid: string | null) => {
+    if (callSid && callSid !== selectedCallRef.current) {
+      return;
+    }
     const seq = ++detailRequestSeqRef.current;
     if (!callSid) {
       setSelectedDetail(null);
@@ -154,7 +157,10 @@ export default function CommandCenterPage() {
   const handleClaimHandoff = async (handoffId: string, supervisorName: string) => {
     setBusyHandoffId(handoffId);
     try {
-      await api.claimHandoff(handoffId, supervisorName);
+      const claimed = await api.claimHandoff(handoffId, supervisorName);
+      setHandoffs((prev) =>
+        prev.map((item) => (item.handoff_id === handoffId ? { ...item, ...claimed } : item)),
+      );
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to claim handoff.");
@@ -201,6 +207,8 @@ export default function CommandCenterPage() {
   };
 
   const queuedHandoffs = handoffs.filter((h) => h.status === "QUEUED").length;
+  const visibleDetail =
+    selectedDetail && selectedDetail.call_sid === selectedCallSid ? selectedDetail : null;
 
   return (
     <div className="min-h-screen" style={{ backgroundColor: "var(--bg-canvas)" }}>
@@ -260,28 +268,28 @@ export default function CommandCenterPage() {
           />
 
           <main className="flex min-w-0 flex-1 flex-col xl:flex-row">
-            {selectedDetail ? (
+            {visibleDetail ? (
               <>
                 <div className="flex min-w-0 flex-1 flex-col lg:h-[calc(100vh-52px)] lg:overflow-y-auto">
                   <GuardrailStepper
-                    call={selectedDetail}
+                    call={visibleDetail}
                     forcingHandoff={forcingHandoff}
                     onForceHandoff={(sid) => void handleForceHandoff(sid)}
                   />
                   <div className="flex-1">
                     <TranscriptStream
-                      turns={selectedDetail.turns}
+                      turns={visibleDetail.turns}
                       budgetMs={status?.ttft_budget_ms ?? 500}
                       warnMs={status?.ttft_warn_ms ?? 700}
                     />
                   </div>
                   <LatencyWaterfall
-                    turns={selectedDetail.turns}
+                    turns={visibleDetail.turns}
                     budgetMs={status?.ttft_budget_ms ?? 500}
                     warnMs={status?.ttft_warn_ms ?? 700}
                   />
                 </div>
-                <ContextInspector call={selectedDetail} />
+                <ContextInspector call={visibleDetail} />
               </>
             ) : (
               <div className="flex flex-1 items-center justify-center p-8">

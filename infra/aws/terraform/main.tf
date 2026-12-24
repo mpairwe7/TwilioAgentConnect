@@ -4,11 +4,15 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.76"
+      version = "~> 6.59"
     }
     archive = {
       source  = "hashicorp/archive"
       version = "~> 2.6"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
     }
   }
 }
@@ -246,6 +250,10 @@ resource "aws_db_subnet_group" "postgres" {
   subnet_ids = aws_subnet.private[*].id
 }
 
+resource "random_id" "pg_final_snapshot" {
+  byte_length = 4
+}
+
 resource "aws_db_instance" "postgres" {
   identifier                = "${var.project_name}-pg"
   engine                    = "postgres"
@@ -260,7 +268,7 @@ resource "aws_db_instance" "postgres" {
   db_subnet_group_name      = aws_db_subnet_group.postgres.name
   vpc_security_group_ids    = [aws_security_group.data.id]
   skip_final_snapshot       = false
-  final_snapshot_identifier = "${var.project_name}-pg-final-snapshot"
+  final_snapshot_identifier = "${var.project_name}-pg-final-${random_id.pg_final_snapshot.hex}"
   tags                      = local.tags
 }
 
@@ -452,7 +460,7 @@ resource "aws_appautoscaling_policy" "active_connections" {
       }
       metrics {
         id          = "e1"
-        expression  = "(m1 / 2) / MAX([m2, 1])"
+        expression  = "(m1 / 2) / IF(FILL(m2, 0) >= 1, FILL(m2, 0), 1)"
         label       = "ApproxActiveWsPerTask"
         return_data = true
       }
@@ -493,4 +501,20 @@ resource "aws_lambda_function" "twiml_failover" {
 resource "aws_lambda_function_url" "twiml_failover" {
   function_name      = aws_lambda_function.twiml_failover.function_name
   authorization_type = "NONE"
+}
+
+resource "aws_lambda_permission" "twiml_failover_url_access" {
+  statement_id           = "AllowPublicFunctionUrlAccess"
+  action                 = "lambda:InvokeFunctionUrl"
+  function_name          = aws_lambda_function.twiml_failover.function_name
+  principal              = "*"
+  function_url_auth_type = "NONE"
+}
+
+resource "aws_lambda_permission" "twiml_failover_url_invoke" {
+  statement_id             = "AllowPublicFunctionUrlInvoke"
+  action                   = "lambda:InvokeFunction"
+  function_name            = aws_lambda_function.twiml_failover.function_name
+  principal                = "*"
+  invoked_via_function_url = true
 }

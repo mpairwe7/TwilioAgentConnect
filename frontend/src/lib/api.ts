@@ -170,6 +170,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   const socketRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [canInterrupt, setCanInterrupt] = useState(false);
   const [callSid, setCallSid] = useState<string | null>(null);
   const [messages, setMessages] = useState<SimulatorMessage[]>([]);
   const [frames, setFrames] = useState<RelayWireFrame[]>([]);
@@ -177,10 +178,16 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   const [handoffData, setHandoffData] = useState<string | null>(null);
   const assistantTextRef = useRef("");
   const streamingRef = useRef(false);
+  const canInterruptRef = useRef(false);
 
   const updateStreaming = useCallback((value: boolean) => {
     streamingRef.current = value;
     setStreaming(value);
+  }, []);
+
+  const updateCanInterrupt = useCallback((value: boolean) => {
+    canInterruptRef.current = value;
+    setCanInterrupt(value);
   }, []);
 
   const pushFrame = useCallback(
@@ -203,7 +210,8 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
     socketRef.current = null;
     setConnected(false);
     updateStreaming(false);
-  }, [updateStreaming]);
+    updateCanInterrupt(false);
+  }, [updateCanInterrupt, updateStreaming]);
 
   useEffect(() => () => disconnect(), [disconnect]);
 
@@ -259,6 +267,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
           if (token) {
             assistantTextRef.current += token;
             const textSnapshot = assistantTextRef.current;
+            updateCanInterrupt(!last);
             setMessages((prev) => {
               const tail = prev[prev.length - 1];
               if (tail && tail.role === "assistant" && tail.streaming) {
@@ -275,6 +284,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
               ];
             });
           } else if (last) {
+            updateCanInterrupt(false);
             setMessages((prev) => {
               const tail = prev[prev.length - 1];
               if (tail && tail.role === "assistant" && tail.streaming) {
@@ -285,11 +295,13 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
           }
           if (last) {
             assistantTextRef.current = "";
+            updateCanInterrupt(false);
           }
         } else if (type === "end") {
           const rawHandoff = String(payload.handoffData ?? "{}");
           setHandoffData(rawHandoff);
           updateStreaming(false);
+          updateCanInterrupt(false);
           setMessages((prev) => [
             ...prev,
             {
@@ -311,9 +323,10 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         if (socketRef.current !== ws) return;
         setConnected(false);
         updateStreaming(false);
+        updateCanInterrupt(false);
       };
     },
-    [disconnect, onCallStarted, pushFrame, updateStreaming],
+    [disconnect, onCallStarted, pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   const sendPrompt = useCallback(
@@ -321,6 +334,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       const trimmed = text.trim();
       if (!trimmed || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
       assistantTextRef.current = "";
+      updateCanInterrupt(false);
       const payload = { type: "prompt", voicePrompt: trimmed, lang: "en-US", last: true };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "prompt", payload);
@@ -330,7 +344,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         { id: `u_${Date.now()}`, role: "user", text: trimmed },
       ]);
     },
-    [pushFrame, updateStreaming],
+    [pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   const sendDtmf = useCallback(
@@ -339,6 +353,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       const wasStreaming = streamingRef.current;
       assistantTextRef.current = "";
       updateStreaming(false);
+      updateCanInterrupt(false);
       const payload = { type: "dtmf", digit };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "dtmf", payload);
@@ -352,13 +367,13 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         return next;
       });
     },
-    [pushFrame, updateStreaming],
+    [pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   const sendInterrupt = useCallback(
     (utteranceOverride?: string) => {
       if (
-        !streamingRef.current ||
+        !canInterruptRef.current ||
         !socketRef.current ||
         socketRef.current.readyState !== WebSocket.OPEN
       ) {
@@ -375,6 +390,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "interrupt", payload);
       updateStreaming(false);
+      updateCanInterrupt(false);
       assistantTextRef.current = "";
       setMessages((prev) => {
         const tail = prev[prev.length - 1];
@@ -387,12 +403,13 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         return prev;
       });
     },
-    [pushFrame, updateStreaming],
+    [pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   return {
     connected,
     streaming,
+    canInterrupt,
     callSid,
     messages,
     frames,

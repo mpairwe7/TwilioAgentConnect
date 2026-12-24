@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { CallSimulator } from "@/components/CallSimulator";
 import { ContextInspector } from "@/components/ContextInspector";
@@ -320,5 +320,82 @@ describe("Aegis Voice Command Center components", () => {
   it("disables Interrupt button in CallSimulator when not streaming", () => {
     render(<CallSimulator onCallStarted={vi.fn()} />);
     expect(screen.getByRole("button", { name: /interrupt \/ barge-in/i })).toBeDisabled();
+  });
+
+  it("displays conference_room and dial_status for claimed handoffs in HandoffDesk", () => {
+    render(
+      <HandoffDesk
+        handoffs={[
+          {
+            ...MOCK_HANDOFF,
+            status: "CLAIMED",
+            claimed_by: "Jordan Hayes",
+            conference_room: "aegis-handoff-HO-TEST1234",
+            dial_status: "manual_join_required",
+          },
+        ]}
+        busyId={null}
+        onClaim={vi.fn()}
+        onResolve={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(/Conference Room: aegis-handoff-HO-TEST1234 · manual_join_required/),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps Interrupt disabled while waiting for first token and enables once token arrives", async () => {
+    const sockets: Array<{
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor() {
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      render(<CallSimulator onCallStarted={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: /start call/i }));
+      await screen.findByText(/CA_SIM_/);
+      const interruptBtn = screen.getByRole("button", { name: /interrupt \/ barge-in/i });
+      const input = screen.getByLabelText(/caller utterance/i);
+      fireEvent.change(input, { target: { value: "Hello" } });
+      fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+      expect(interruptBtn).toBeDisabled();
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({ type: "text", token: "Sure, ", last: false }),
+        });
+      });
+      await vi.waitFor(() => expect(interruptBtn).toBeEnabled());
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({ type: "text", token: "done.", last: true }),
+        });
+      });
+      await vi.waitFor(() => expect(interruptBtn).toBeDisabled());
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

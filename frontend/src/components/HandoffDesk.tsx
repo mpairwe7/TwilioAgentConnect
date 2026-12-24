@@ -167,6 +167,16 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                     Claimed by {active.claimed_by}
                   </p>
                 )}
+                {active.status === "CLAIMED" && (
+                  <p
+                    className="font-mono-tech text-[12px]"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    Conference Room:{" "}
+                    {active.conference_room ?? `aegis-handoff-${active.handoff_id}`}
+                    {active.dial_status ? ` · ${active.dial_status}` : ""}
+                  </p>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">

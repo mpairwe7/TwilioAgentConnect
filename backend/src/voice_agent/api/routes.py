@@ -87,9 +87,25 @@ async def force_handoff(call_sid: str, request: Request) -> dict[str, Any]:
     return {"call_sid": call_sid, "handoff_triggered": True}
 
 
+def _handoff_dial_status(request: Request) -> str:
+    settings = request.app.state.settings
+    if (
+        settings.twilio_configured
+        and settings.twilio_phone_number
+        and settings.twilio_specialist_phone
+    ):
+        return "specialist_dial_configured"
+    return "manual_join_required"
+
+
 @router.get("/handoffs")
 async def list_handoffs(request: Request) -> dict[str, Any]:
     handoffs = await request.app.state.durable.list_handoffs()
+    dial_status = _handoff_dial_status(request)
+    for item in handoffs:
+        if item.get("status") == "CLAIMED":
+            item["conference_room"] = f"aegis-handoff-{item['handoff_id']}"
+            item["dial_status"] = dial_status
     return {"handoffs": handoffs}
 
 
@@ -113,14 +129,7 @@ async def claim_handoff(
             )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
     updated["conference_room"] = f"aegis-handoff-{handoff_id}"
-    updated["dial_status"] = "manual_join_required"
-    settings = request.app.state.settings
-    if (
-        settings.twilio_configured
-        and settings.twilio_phone_number
-        and settings.twilio_specialist_phone
-    ):
-        updated["dial_status"] = "specialist_dial_configured"
+    updated["dial_status"] = _handoff_dial_status(request)
     await request.app.state.ops_bus.publish("handoff_updated", updated)
     return updated
 

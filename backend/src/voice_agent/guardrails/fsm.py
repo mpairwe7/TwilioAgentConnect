@@ -36,6 +36,7 @@ class GuardrailState(BaseModel):
     max_verification_attempts: int = 3
     risk_score: int = 0
     handoff_reason: str | None = None
+    handoff_reason_code: str | None = None
     pii_redaction_count: int = 0
     active_locks: list[str] = Field(
         default_factory=lambda: [
@@ -236,6 +237,7 @@ class GuardrailEngine:
 
     def request_handoff(self, reason_code: str, summary: str) -> GuardrailState:
         self.state.stage = CallStage.HANDOFF_REQUESTED
+        self.state.handoff_reason_code = reason_code
         self.state.handoff_reason = f"{reason_code}: {summary}" if summary else reason_code
         self._sync_locks()
         return self.state

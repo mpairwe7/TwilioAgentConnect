@@ -127,6 +127,8 @@ export interface HandoffRecord {
   urgency: string;
   status: "QUEUED" | "CLAIMED" | "RESOLVED";
   claimed_by: string | null;
+  conference_room?: string;
+  dial_status?: string;
   packet: HandoffPacket;
   created_at: string;
   updated_at: string;

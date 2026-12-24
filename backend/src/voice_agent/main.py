@@ -51,6 +51,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if cfg.app_env != "local" and not cfg.operator_api_key:
             raise RuntimeError("OPERATOR_API_KEY must be set when APP_ENV is not local.")
+        if cfg.app_env != "local" and cfg.twilio_configured and not cfg.twilio_validate_signature:
+            raise RuntimeError(
+                "TWILIO_VALIDATE_SIGNATURE must be true when Twilio credentials are configured outside local."
+            )
         durable = create_durable_store(cfg.database_url)
         hot_state = create_hot_state_store(cfg.redis_url)
         await durable.init_schema(seed_demo=(cfg.app_env == "local"))
@@ -248,8 +252,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             send_fn=_send_message,
         )
 
-        registered_sid: str | None = None
-        registered_handler: Callable[[str], Awaitable[None]] | None = None
+        registered_sid: str | None = f"pending:{uuid.uuid4().hex[:8]}"
+
+        async def _on_handoff(reason_code: str) -> None:
+            await orchestrator.trigger_warm_handoff(reason_code)
+
+        registered_handler: Callable[[str], Awaitable[None]] = _on_handoff
+        state.drain.register(registered_sid, registered_handler)
         disconnected_abruptly = False
         try:
             while True:
@@ -269,16 +278,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 event = parse_inbound_event(payload)
 
                 if isinstance(event, SetupEvent):
-                    if registered_sid and registered_sid != event.call_sid:
-                        state.drain.unregister(registered_sid, registered_handler)
+                    prev_sid = registered_sid
                     await orchestrator.handle_setup(event)
+                    state.drain.register(event.call_sid, registered_handler)
+                    if prev_sid and prev_sid != event.call_sid:
+                        state.drain.unregister(prev_sid, registered_handler)
                     registered_sid = event.call_sid
-
-                    async def _on_handoff(reason_code: str) -> None:
-                        await orchestrator.trigger_warm_handoff(reason_code)
-
-                    registered_handler = _on_handoff
-                    state.drain.register(registered_sid, _on_handoff)
+                    if state.drain.is_draining:
+                        await orchestrator.trigger_warm_handoff("drain_deadline")
                 elif isinstance(event, PromptEvent):
                     await orchestrator.handle_prompt(event)
                 elif isinstance(event, InterruptEvent):
