@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2, Lock, PhoneForwarded, ShieldAlert } from "lucide-react";
-import type { CallDetail, CallStage } from "@/lib/types";
+import type { CallDetail } from "@/lib/types";
 
 interface GuardrailStepperProps {
   call: CallDetail;
@@ -9,15 +9,11 @@ interface GuardrailStepperProps {
   onForceHandoff: (callSid: string) => void;
 }
 
-const STAGES: Array<{ id: string; label: string; match: CallStage[] }> = [
-  { id: "disclosure", label: "Disclosure", match: ["GREETING", "DISCLOSURE_REQUIRED"] },
-  { id: "identity", label: "Identity", match: ["UNVERIFIED", "VERIFYING"] },
-  { id: "authorized", label: "Authorized", match: ["VERIFIED"] },
-  {
-    id: "terminal",
-    label: "Handoff / Closed",
-    match: ["HANDOFF_REQUESTED", "HANDOFF_IN_PROGRESS", "CLOSED"],
-  },
+const STAGES: Array<{ id: string; label: string }> = [
+  { id: "disclosure", label: "Disclosure" },
+  { id: "identity", label: "Identity" },
+  { id: "authorized", label: "Authorized" },
+  { id: "terminal", label: "Handoff / Closed" },
 ];
 
 function resolveStageIndex(call: CallDetail): number {
@@ -126,7 +122,10 @@ export function GuardrailStepper({
 
       <ol className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label="Guardrail stages">
         {STAGES.map((step, idx) => {
-          const completed = idx < activeIdx || (idx === 2 && guardrail.identity_verified && activeIdx === 3);
+          const completed =
+            (idx === 0 && guardrail.disclosure_spoken && activeIdx > 0) ||
+            (idx === 1 && guardrail.identity_verified) ||
+            (idx === 2 && guardrail.identity_verified && activeIdx === 3);
           const current = idx === activeIdx;
           const borderColor = current
             ? "var(--accent)"

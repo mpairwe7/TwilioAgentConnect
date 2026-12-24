@@ -21,7 +21,8 @@ export function toWsUrl(path: string): string {
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const proxyPath = `/api/ops${path.replace(/^\/api/, "")}`;
+  const res = await fetch(proxyPath, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -71,6 +72,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ draining }),
     }),
+  createOpsWsTicket: () =>
+    fetchJson<{ ticket: string; expires_in: number }>("/api/ops/ws-ticket", {
+      method: "POST",
+    }),
 };
 
 export function useOpsStream(onEvent: (event: OpsEvent) => void): {
@@ -86,9 +91,32 @@ export function useOpsStream(onEvent: (event: OpsEvent) => void): {
     let socket: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const connect = () => {
+    const scheduleReconnect = () => {
       if (!active) return;
-      socket = new WebSocket(toWsUrl("/ws/ops"));
+      setConnected(false);
+      attempt += 1;
+      const delay = Math.min(5000, 400 * 2 ** Math.min(attempt, 4));
+      timer = setTimeout(() => {
+        void connect();
+      }, delay);
+    };
+
+    const connect = async () => {
+      if (!active) return;
+      let ticket = "";
+      try {
+        const res = await api.createOpsWsTicket();
+        if (!active) return;
+        ticket = res.ticket || "";
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      if (!ticket || !active) {
+        scheduleReconnect();
+        return;
+      }
+      socket = new WebSocket(toWsUrl(`/ws/ops?ticket=${encodeURIComponent(ticket)}`));
       socket.onopen = () => {
         if (!active) return;
         attempt = 0;
@@ -106,18 +134,14 @@ export function useOpsStream(onEvent: (event: OpsEvent) => void): {
         onEventRef.current(parsed);
       };
       socket.onclose = () => {
-        if (!active) return;
-        setConnected(false);
-        attempt += 1;
-        const delay = Math.min(5000, 400 * 2 ** Math.min(attempt, 4));
-        timer = setTimeout(connect, delay);
+        scheduleReconnect();
       };
       socket.onerror = () => {
         socket?.close();
       };
     };
 
-    connect();
+    void connect();
     return () => {
       active = false;
       if (timer) clearTimeout(timer);
@@ -152,6 +176,12 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   const [error, setError] = useState<string | null>(null);
   const [handoffData, setHandoffData] = useState<string | null>(null);
   const assistantTextRef = useRef("");
+  const streamingRef = useRef(false);
+
+  const updateStreaming = useCallback((value: boolean) => {
+    streamingRef.current = value;
+    setStreaming(value);
+  }, []);
 
   const pushFrame = useCallback(
     (direction: "inbound" | "outbound", frame_type: string, payload: Record<string, unknown>) => {
@@ -172,8 +202,8 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
     socketRef.current?.close();
     socketRef.current = null;
     setConnected(false);
-    setStreaming(false);
-  }, []);
+    updateStreaming(false);
+  }, [updateStreaming]);
 
   useEffect(() => () => disconnect(), [disconnect]);
 
@@ -225,7 +255,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         if (type === "text") {
           const token = String(payload.token ?? "");
           const last = Boolean(payload.last);
-          setStreaming(!last);
+          updateStreaming(!last);
           if (token) {
             assistantTextRef.current += token;
             const textSnapshot = assistantTextRef.current;
@@ -259,7 +289,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         } else if (type === "end") {
           const rawHandoff = String(payload.handoffData ?? "{}");
           setHandoffData(rawHandoff);
-          setStreaming(false);
+          updateStreaming(false);
           setMessages((prev) => [
             ...prev,
             {
@@ -280,10 +310,10 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       ws.onclose = () => {
         if (socketRef.current !== ws) return;
         setConnected(false);
-        setStreaming(false);
+        updateStreaming(false);
       };
     },
-    [disconnect, onCallStarted, pushFrame],
+    [disconnect, onCallStarted, pushFrame, updateStreaming],
   );
 
   const sendPrompt = useCallback(
@@ -294,32 +324,46 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       const payload = { type: "prompt", voicePrompt: trimmed, lang: "en-US", last: true };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "prompt", payload);
-      setStreaming(true);
+      updateStreaming(true);
       setMessages((prev) => [
         ...prev,
         { id: `u_${Date.now()}`, role: "user", text: trimmed },
       ]);
     },
-    [pushFrame],
+    [pushFrame, updateStreaming],
   );
 
   const sendDtmf = useCallback(
     (digit: string) => {
       if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
+      const wasStreaming = streamingRef.current;
+      assistantTextRef.current = "";
+      updateStreaming(false);
       const payload = { type: "dtmf", digit };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "dtmf", payload);
-      setMessages((prev) => [
-        ...prev,
-        { id: `d_${Date.now()}_${digit}`, role: "user", text: `[DTMF ${digit}]` },
-      ]);
+      setMessages((prev) => {
+        const next = [...prev];
+        const tail = next[next.length - 1];
+        if (wasStreaming && tail && tail.role === "assistant" && tail.streaming) {
+          next[next.length - 1] = { ...tail, streaming: false, interrupted: true };
+        }
+        next.push({ id: `d_${Date.now()}_${digit}`, role: "user", text: `[DTMF ${digit}]` });
+        return next;
+      });
     },
-    [pushFrame],
+    [pushFrame, updateStreaming],
   );
 
   const sendInterrupt = useCallback(
     (utteranceOverride?: string) => {
-      if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
+      if (
+        !streamingRef.current ||
+        !socketRef.current ||
+        socketRef.current.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
       const heard =
         utteranceOverride ??
         (assistantTextRef.current.trim().split(/\s+/).slice(0, 6).join(" ") || "");
@@ -330,7 +374,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "interrupt", payload);
-      setStreaming(false);
+      updateStreaming(false);
       assistantTextRef.current = "";
       setMessages((prev) => {
         const tail = prev[prev.length - 1];
@@ -343,7 +387,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         return prev;
       });
     },
-    [pushFrame],
+    [pushFrame, updateStreaming],
   );
 
   return {

@@ -18,3 +18,8 @@ output "ecs_cluster_name" {
 output "failover_lambda_arn" {
   value = aws_lambda_function.twiml_failover.arn
 }
+
+output "failover_lambda_url" {
+  value       = aws_lambda_function_url.twiml_failover.function_url
+  description = "Configure as the Twilio Voice number Primary Handler Fails URL."
+}

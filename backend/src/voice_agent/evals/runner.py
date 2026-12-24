@@ -1,6 +1,8 @@
 import asyncio
+import concurrent.futures
 import json
 import statistics
+import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -9,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
-from voice_agent.config import Settings
+from voice_agent.config import isolated_mock_settings
 from voice_agent.evals.scenarios import GOLDEN_SCENARIOS, EvalScenario
 
 
@@ -27,29 +29,41 @@ def compute_percentile(samples: list[float], pct: float) -> float | None:
 
 
 def receive_turn_frames(
-    ws: WebSocketTestSession, *, max_frames: int = 120
+    ws: WebSocketTestSession, *, max_frames: int = 120, timeout_seconds: float = 5.0
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     frames: list[dict[str, Any]] = []
     end_frame: dict[str, Any] | None = None
-    for _ in range(max_frames):
-        frame: dict[str, Any] = ws.receive_json()
-        frames.append(frame)
-        if frame.get("type") == "end":
-            end_frame = frame
-            break
-        if frame.get("type") == "text" and frame.get("last") is True:
-            break
+    deadline = time.monotonic() + timeout_seconds
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        for _ in range(max_frames):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out after {timeout_seconds}s waiting for ConversationRelay frame."
+                )
+            future = pool.submit(ws.receive_json)
+            try:
+                frame: dict[str, Any] = future.result(timeout=remaining)
+            except concurrent.futures.TimeoutError as exc:
+                raise TimeoutError(
+                    f"Timed out after {timeout_seconds}s waiting for ConversationRelay frame."
+                ) from exc
+            frames.append(frame)
+            if frame.get("type") == "end":
+                end_frame = frame
+                break
+            if frame.get("type") == "text" and frame.get("last") is True:
+                break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return frames, end_frame
 
 
 def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
     from voice_agent.main import create_app
 
-    settings = Settings(
-        app_env="local",
-        llm_provider="mock",
-        database_url="sqlite:///:memory:",
-        redis_url="",
+    settings = isolated_mock_settings(
         tool_filler_delay_ms=150,
         tool_timeout_ms=1000,
     )

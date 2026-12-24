@@ -7,6 +7,7 @@ import { GuardrailStepper } from "@/components/GuardrailStepper";
 import { HandoffDesk } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
 import { TopBar } from "@/components/TopBar";
+import { TranscriptStream } from "@/components/TranscriptStream";
 import type { CallDetail, EvalRunReport, EvalScenarioMeta, HandoffRecord } from "@/lib/types";
 
 const MOCK_CALL: CallDetail = {
@@ -252,5 +253,72 @@ describe("Aegis Voice Command Center components", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /drain node/i }));
     expect(onToggleDrain).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps unverified handoff stages incomplete in GuardrailStepper", () => {
+    const unverifiedHandoff: CallDetail = {
+      ...MOCK_CALL,
+      stage: "HANDOFF_IN_PROGRESS",
+      status: "HANDOFF",
+      guardrail: {
+        ...MOCK_CALL.guardrail,
+        stage: "HANDOFF_IN_PROGRESS",
+        disclosure_spoken: true,
+        identity_verified: false,
+      },
+    };
+    render(
+      <GuardrailStepper call={unverifiedHandoff} forcingHandoff={false} onForceHandoff={vi.fn()} />,
+    );
+    const identityItem = screen.getByText("Identity").closest("li");
+    const authorizedItem = screen.getByText("Authorized").closest("li");
+    const disclosureItem = screen.getByText("Disclosure").closest("li");
+    expect(disclosureItem).toHaveStyle({ color: "var(--ok)" });
+    expect(identityItem).toHaveStyle({ color: "var(--text-muted)" });
+    expect(authorizedItem).toHaveStyle({ color: "var(--text-muted)" });
+  });
+
+  it("renders danger styling for generic TOOL_ERROR in TranscriptStream", () => {
+    render(
+      <TranscriptStream
+        turns={[
+          {
+            id: 9,
+            turn_id: 3,
+            role: "assistant",
+            content: "Temporary error.",
+            interrupted: false,
+            utterance_until_interrupt: null,
+            latency: null,
+            tool_events: [
+              {
+                tool_name: "freeze_card",
+                ok: false,
+                policy_code: "TOOL_ERROR",
+                duration_ms: 52,
+                filler_emitted: true,
+                timed_out: false,
+              },
+            ],
+            created_at: "2026-12-24T22:01:00Z",
+          },
+        ]}
+      />,
+    );
+    const badge = screen.getByText(/freeze_card · TOOL_ERROR/);
+    expect(badge).toHaveStyle({ color: "var(--danger)" });
+  });
+
+  it("renders cumulative TTFT pin marker in LatencyWaterfall", () => {
+    render(<LatencyWaterfall turns={MOCK_CALL.turns} budgetMs={500} warnMs={700} />);
+    expect(screen.getByTestId("ttft-marker")).toHaveAttribute(
+      "aria-label",
+      "Cumulative TTFT 120 ms",
+    );
+  });
+
+  it("disables Interrupt button in CallSimulator when not streaming", () => {
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    expect(screen.getByRole("button", { name: /interrupt \/ barge-in/i })).toBeDisabled();
   });
 });

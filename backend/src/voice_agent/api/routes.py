@@ -1,3 +1,4 @@
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -81,7 +82,7 @@ async def force_handoff(call_sid: str, request: Request) -> dict[str, Any]:
     if not triggered:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Call is not currently active on this runtime node.",
+            detail="Call is not currently active.",
         )
     return {"call_sid": call_sid, "handoff_triggered": True}
 
@@ -176,6 +177,13 @@ async def trigger_eval_run(request: Request) -> dict[str, Any]:
 async def list_eval_runs(request: Request) -> dict[str, Any]:
     runs = await request.app.state.durable.list_eval_runs(limit=20)
     return {"runs": runs}
+
+
+@router.post("/ops/ws-ticket")
+async def create_ops_ws_ticket(request: Request) -> dict[str, Any]:
+    token = secrets.token_urlsafe(32)
+    await request.app.state.hot_state.issue_ticket(token, ttl_seconds=30)
+    return {"ticket": token, "expires_in": 30}
 
 
 @router.post("/admin/drain")

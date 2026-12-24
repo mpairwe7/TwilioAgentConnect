@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import signal
@@ -56,8 +57,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         memory = create_memory_client(cfg, durable)
         trust = CallerTrustService(cfg)
         llm = create_llm_provider(cfg)
-        ops_bus = OpsEventBus()
-        drain = DrainController()
+        ops_bus = OpsEventBus(redis_url=cfg.redis_url)
+        drain = DrainController(redis_url=cfg.redis_url)
+        await ops_bus.start()
+        await drain.start()
         tac_integration = TACIntegration(cfg)
         handoff_manager = HandoffManager(durable, ops_bus)
         tool_runner = TimeoutToolRunner(
@@ -118,6 +121,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await drain.wait_or_handoff(timeout_seconds=cfg.drain_timeout_seconds)
             if installed_sigterm and previous_sigterm is not None:
                 signal.signal(signal.SIGTERM, previous_sigterm)
+            await drain.close()
+            await ops_bus.close()
             await hot_state.close()
             await durable.close()
 
@@ -199,9 +204,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not expected_key and settings.app_env != "local":
             await websocket.close(code=1008)
             return
-        if expected_key and websocket.query_params.get("api_key", "") != expected_key:
-            await websocket.close(code=1008)
-            return
+        if expected_key:
+            provided_key = websocket.query_params.get("api_key", "")
+            ticket = websocket.query_params.get("ticket", "")
+            authorized = bool(provided_key and hmac.compare_digest(provided_key, expected_key))
+            if not authorized and ticket:
+                authorized = await websocket.app.state.hot_state.consume_ticket(ticket)
+            if not authorized:
+                await websocket.close(code=1008)
+                return
         ops_bus: OpsEventBus = websocket.app.state.ops_bus
         await ops_bus.connect(websocket)
         try:
@@ -238,6 +249,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
         registered_sid: str | None = None
+        registered_handler: Callable[[str], Awaitable[None]] | None = None
         disconnected_abruptly = False
         try:
             while True:
@@ -258,13 +270,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
                 if isinstance(event, SetupEvent):
                     if registered_sid and registered_sid != event.call_sid:
-                        state.drain.unregister(registered_sid)
+                        state.drain.unregister(registered_sid, registered_handler)
                     await orchestrator.handle_setup(event)
                     registered_sid = event.call_sid
 
                     async def _on_handoff(reason_code: str) -> None:
                         await orchestrator.trigger_warm_handoff(reason_code)
 
+                    registered_handler = _on_handoff
                     state.drain.register(registered_sid, _on_handoff)
                 elif isinstance(event, PromptEvent):
                     await orchestrator.handle_prompt(event)
@@ -286,7 +299,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await orchestrator.trigger_warm_handoff("runtime_error", urgency="HIGH")
         finally:
             if registered_sid:
-                state.drain.unregister(registered_sid)
+                state.drain.unregister(registered_sid, registered_handler)
             await orchestrator.close(terminal=not disconnected_abruptly)
 
     return app

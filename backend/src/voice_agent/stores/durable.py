@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -761,25 +762,38 @@ class SQLiteDurableStore:
             replay = dict(existing)
             replay["idempotent_replay"] = True
             return replay
-        await conn.execute(
-            """
-            INSERT INTO disputes
-            (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                dispute["dispute_id"],
-                dispute["call_sid"],
-                dispute["customer_id"],
-                dispute["tx_id"],
-                dispute["merchant"],
-                dispute["amount_usd"],
-                dispute["status"],
-                dispute["idempotency_key"],
-                dispute["created_at"],
-            ),
-        )
-        await conn.commit()
+        try:
+            await conn.execute(
+                """
+                INSERT INTO disputes
+                (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dispute["dispute_id"],
+                    dispute["call_sid"],
+                    dispute["customer_id"],
+                    dispute["tx_id"],
+                    dispute["merchant"],
+                    dispute["amount_usd"],
+                    dispute["status"],
+                    dispute["idempotency_key"],
+                    dispute["created_at"],
+                ),
+            )
+            await conn.commit()
+        except sqlite3.IntegrityError:
+            existing = await (
+                await conn.execute(
+                    "SELECT * FROM disputes WHERE idempotency_key = ?",
+                    (dispute["idempotency_key"],),
+                )
+            ).fetchone()
+            if existing is not None:
+                replay = dict(existing)
+                replay["idempotent_replay"] = True
+                return replay
+            raise
         dispute["idempotent_replay"] = False
         return dispute
 
@@ -1225,22 +1239,33 @@ class PostgresDurableStore:
                 replay = dict(existing)
                 replay["idempotent_replay"] = True
                 return replay
-            await conn.execute(
-                """
-                INSERT INTO disputes
-                (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                """,
-                dispute["dispute_id"],
-                dispute["call_sid"],
-                dispute["customer_id"],
-                dispute["tx_id"],
-                dispute["merchant"],
-                dispute["amount_usd"],
-                dispute["status"],
-                dispute["idempotency_key"],
-                dispute["created_at"],
-            )
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO disputes
+                    (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                    """,
+                    dispute["dispute_id"],
+                    dispute["call_sid"],
+                    dispute["customer_id"],
+                    dispute["tx_id"],
+                    dispute["merchant"],
+                    dispute["amount_usd"],
+                    dispute["status"],
+                    dispute["idempotency_key"],
+                    dispute["created_at"],
+                )
+            except asyncpg.UniqueViolationError:
+                existing = await conn.fetchrow(
+                    "SELECT * FROM disputes WHERE idempotency_key = $1",
+                    dispute["idempotency_key"],
+                )
+                if existing is not None:
+                    replay = dict(existing)
+                    replay["idempotent_replay"] = True
+                    return replay
+                raise
         dispute["idempotent_replay"] = False
         return dispute
 

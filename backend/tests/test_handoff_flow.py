@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 
 from fastapi.testclient import TestClient
 
@@ -7,8 +8,10 @@ from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.main import create_app
 
 
-def test_high_value_dispute_emits_redacted_handoff_and_conference_twiml() -> None:
-    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+def test_high_value_dispute_emits_redacted_handoff_and_conference_twiml(
+    mock_settings: Callable[..., Settings],
+) -> None:
+    app = create_app(mock_settings())
     call_sid = "CA_HANDOFF_TEST"
     with TestClient(app) as client:
         with client.websocket_connect("/ws/conversation-relay") as ws:

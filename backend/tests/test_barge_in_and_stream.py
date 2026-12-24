@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 
 from fastapi.testclient import TestClient
 
@@ -7,8 +8,10 @@ from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.main import create_app
 
 
-def test_barge_in_cancels_stream_and_truncates_history() -> None:
-    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+def test_barge_in_cancels_stream_and_truncates_history(
+    mock_settings: Callable[..., Settings],
+) -> None:
+    app = create_app(mock_settings())
     call_sid = "CA_BARGE_TEST"
     with TestClient(app) as client:
         with client.websocket_connect("/ws/conversation-relay") as ws:
@@ -59,8 +62,8 @@ def test_barge_in_cancels_stream_and_truncates_history() -> None:
         assert interrupted[0]["content"] == "Once your identity is verified"
 
 
-def test_prompt_injection_blocked_over_websocket() -> None:
-    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+def test_prompt_injection_blocked_over_websocket(mock_settings: Callable[..., Settings]) -> None:
+    app = create_app(mock_settings())
     call_sid = "CA_INJECT_TEST"
     with TestClient(app) as client:
         with client.websocket_connect("/ws/conversation-relay") as ws:
@@ -92,8 +95,10 @@ def test_prompt_injection_blocked_over_websocket() -> None:
         assert detail["guardrail"]["identity_verified"] is False
 
 
-def test_wire_frames_redact_pan_cvv_and_mask_dtmf_and_phone() -> None:
-    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+def test_wire_frames_redact_pan_cvv_and_mask_dtmf_and_phone(
+    mock_settings: Callable[..., Settings],
+) -> None:
+    app = create_app(mock_settings())
     call_sid = "CA_REDACT_WIRE"
     with TestClient(app) as client:
         with client.websocket_connect("/ws/conversation-relay") as ws:

@@ -39,12 +39,16 @@ export function LatencyWaterfall({
             Guardrail
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--ok)" }} />
-            LLM TTFT
-          </span>
-          <span className="inline-flex items-center gap-1">
             <span className="inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--warn)" }} />
             Tool
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--ok)" }} />
+            Stream
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-3 w-0.5" style={{ backgroundColor: "var(--text-primary)" }} />
+            TTFT pin
           </span>
           <span className="font-mono-tech">
             Target {budgetMs} ms / Warn {warnMs} ms
@@ -60,12 +64,13 @@ export function LatencyWaterfall({
         <div className="space-y-2">
           {samples.map((turn) => {
             const latency = turn.latency!;
-            const guardPct = Math.min(100, (latency.guardrail_ms / maxTotal) * 100);
-            const ttftPct = Math.min(100 - guardPct, (latency.llm_ttft_ms / maxTotal) * 100);
-            const toolPct = Math.min(
-              100 - guardPct - ttftPct,
-              (latency.tool_ms / maxTotal) * 100,
-            );
+            const guardMs = Math.max(0, latency.guardrail_ms);
+            const toolMs = Math.max(0, latency.tool_ms);
+            const streamMs = Math.max(0, latency.total_ms - guardMs - toolMs);
+            const guardPct = Math.min(100, (guardMs / maxTotal) * 100);
+            const toolPct = Math.min(100 - guardPct, (toolMs / maxTotal) * 100);
+            const streamPct = Math.min(100 - guardPct - toolPct, (streamMs / maxTotal) * 100);
+            const ttftLeft = Math.min(100, (latency.llm_ttft_ms / maxTotal) * 100);
             const budgetLeft = Math.min(100, (budgetMs / maxTotal) * 100);
             const warnLeft = Math.min(100, (warnMs / maxTotal) * 100);
 
@@ -85,34 +90,41 @@ export function LatencyWaterfall({
                   }}
                 >
                   <div className="flex h-full w-full">
-                    {latency.guardrail_ms > 0 && (
+                    {guardMs > 0 && (
                       <div
                         style={{
                           width: `${Math.max(guardPct, 0.8)}%`,
                           backgroundColor: "var(--accent)",
                         }}
-                        title={`Guardrail: ${latency.guardrail_ms} ms`}
+                        title={`Guardrail: ${guardMs} ms`}
                       />
                     )}
-                    {latency.llm_ttft_ms > 0 && (
-                      <div
-                        style={{
-                          width: `${Math.max(ttftPct, 0.8)}%`,
-                          backgroundColor: "var(--ok)",
-                        }}
-                        title={`LLM TTFT: ${latency.llm_ttft_ms} ms`}
-                      />
-                    )}
-                    {latency.tool_ms > 0 && (
+                    {toolMs > 0 && (
                       <div
                         style={{
                           width: `${Math.max(toolPct, 1.2)}%`,
                           backgroundColor: "var(--warn)",
                         }}
-                        title={`Tool: ${latency.tool_ms} ms`}
+                        title={`Tool: ${toolMs} ms`}
+                      />
+                    )}
+                    {streamMs > 0 && (
+                      <div
+                        style={{
+                          width: `${Math.max(streamPct, 0.8)}%`,
+                          backgroundColor: "var(--ok)",
+                        }}
+                        title={`Stream: ${streamMs.toFixed(1)} ms`}
                       />
                     )}
                   </div>
+                  <div
+                    data-testid="ttft-marker"
+                    aria-label={`Cumulative TTFT ${Math.round(latency.llm_ttft_ms)} ms`}
+                    className="pointer-events-none absolute top-0 bottom-0 w-0.5"
+                    style={{ left: `${ttftLeft}%`, backgroundColor: "var(--text-primary)" }}
+                    title={`Cumulative TTFT: ${latency.llm_ttft_ms} ms`}
+                  />
                   <div
                     className="pointer-events-none absolute top-0 bottom-0 w-px"
                     style={{ left: `${budgetLeft}%`, backgroundColor: "var(--ok)" }}

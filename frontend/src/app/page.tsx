@@ -42,6 +42,8 @@ export default function CommandCenterPage() {
   const [error, setError] = useState<string | null>(null);
 
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyCallSidsRef = useRef<Set<string>>(new Set());
+  const detailRequestSeqRef = useRef(0);
   const selectedCallRef = useRef<string | null>(null);
   selectedCallRef.current = selectedCallSid;
 
@@ -87,15 +89,20 @@ export default function CommandCenterPage() {
   }, [statusFilter]);
 
   const refreshCallDetail = useCallback(async (callSid: string | null) => {
+    const seq = ++detailRequestSeqRef.current;
     if (!callSid) {
       setSelectedDetail(null);
       return;
     }
     try {
       const detail = await api.getCallDetail(callSid);
-      setSelectedDetail(detail);
+      if (seq === detailRequestSeqRef.current && selectedCallRef.current === callSid) {
+        setSelectedDetail(detail);
+      }
     } catch {
-      setSelectedDetail(null);
+      if (seq === detailRequestSeqRef.current && selectedCallRef.current === callSid) {
+        setSelectedDetail(null);
+      }
     }
   }, []);
 
@@ -104,17 +111,25 @@ export default function CommandCenterPage() {
   }, [refreshAll]);
 
   useEffect(() => {
+    setSelectedDetail(null);
     void refreshCallDetail(selectedCallSid);
   }, [selectedCallSid, refreshCallDetail]);
 
   const handleOpsEvent = useCallback(
     (event: OpsEvent) => {
-      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       const eventSid = String(event.payload.call_sid ?? "");
+      if (eventSid) {
+        dirtyCallSidsRef.current.add(eventSid);
+      }
+      if (refreshTimerRef.current) return;
       refreshTimerRef.current = setTimeout(() => {
+        refreshTimerRef.current = null;
+        const dirty = new Set(dirtyCallSidsRef.current);
+        dirtyCallSidsRef.current.clear();
         void refreshAll();
-        if (eventSid && eventSid === selectedCallRef.current) {
-          void refreshCallDetail(eventSid);
+        const activeSid = selectedCallRef.current;
+        if (activeSid && dirty.has(activeSid)) {
+          void refreshCallDetail(activeSid);
         }
       }, 250);
     },
@@ -329,14 +344,14 @@ export default function CommandCenterPage() {
         />
       )}
 
-      {activeTab === "simulator" && (
+      <div className={activeTab === "simulator" ? "" : "hidden"}>
         <CallSimulator
           onCallStarted={(sid) => {
             setSelectedCallSid(sid);
             void refreshAll();
           }}
         />
-      )}
+      </div>
 
       {activeTab === "evals" && (
         <EvalLab

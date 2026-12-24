@@ -62,11 +62,70 @@ def _mask_pan_prefixes(segment: str) -> tuple[str, int]:
     return "".join(out), count
 
 
+_HOLD_BACK_PATTERNS = (
+    re.compile(
+        r"\b(?:cvv|cvc|ssn|social(?:\s+security(?:\s+number)?)?|security(?:\s+code)?|"
+        r"card(?:\s+verification(?:\s+code)?)?)(?:\s+(?:number|code))?(?:\s+is)?[\s:=-]*[\d -]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:social\s+s\w*|security\s+c\w*|card\s+v\w*|card\s+verification\s+c\w*|"
+        r"(?:cvv|cvc|ssn|social\s+security|security\s+code|card\s+verification(?:\s+code)?)"
+        r"(?:\s+(?:number|code))?\s+(?:n\w*|c\w*|i\w*))$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:c|cv|s|ss|so|soc|soci|socia|se|sec|secu|secur|securi|securit|"
+        r"ca|car|v|ve|ver|veri|verif|verifi|verific|verifica|verificat|verificati|verificatio|"
+        r"co|cod|n|nu|num|numb|numbe|i)$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\d[\d -]*$"),
+)
+_MAX_HOLDBACK_CHARS = 96
+
+
+def _safe_split_index(text: str) -> int:
+    split = len(text)
+    for pattern in _HOLD_BACK_PATTERNS:
+        match = pattern.search(text)
+        if match and match.start() < split:
+            split = match.start()
+    if len(text) - split > _MAX_HOLDBACK_CHARS:
+        split = len(text) - _MAX_HOLDBACK_CHARS
+    return split
+
+
 @dataclass(frozen=True)
 class RedactionResult:
     text: str
     count: int = 0
     categories: tuple[str, ...] = field(default_factory=tuple)
+
+
+class StreamingPIIRedactor:
+    """Buffers ambiguous trailing fragments so PAN, SSN, and CVV patterns are redacted across chunk boundaries."""
+
+    def __init__(self) -> None:
+        self._buffer = ""
+
+    def feed(self, chunk: str) -> RedactionResult:
+        if not chunk:
+            return RedactionResult(text="")
+        self._buffer += chunk
+        split = _safe_split_index(self._buffer)
+        if split <= 0:
+            return RedactionResult(text="")
+        emit_raw = self._buffer[:split]
+        self._buffer = self._buffer[split:]
+        return PIIRedactor.redact(emit_raw)
+
+    def flush(self) -> RedactionResult:
+        if not self._buffer:
+            return RedactionResult(text="")
+        remaining = self._buffer
+        self._buffer = ""
+        return PIIRedactor.redact(remaining)
 
 
 class PIIRedactor:

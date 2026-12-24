@@ -1,7 +1,7 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -80,3 +80,32 @@ class Settings(BaseSettings):
     @property
     def handoff_webhook_url(self) -> str:
         return f"{self.twilio_public_domain.rstrip('/')}/webhooks/handoff"
+
+
+class _IsolatedSettings(Settings):
+    model_config = SettingsConfigDict(env_file=None, extra="ignore")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
+
+
+def isolated_mock_settings(**overrides: Any) -> Settings:
+    """Build deterministic local mock settings ignoring .env and process environment."""
+    defaults: dict[str, Any] = {
+        "app_env": "local",
+        "llm_provider": "mock",
+        "database_url": "sqlite:///:memory:",
+        "redis_url": "",
+        "twilio_validate_signature": False,
+        "operator_api_key": "",
+    }
+    defaults.update(overrides)
+    return _IsolatedSettings(**defaults)

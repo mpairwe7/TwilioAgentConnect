@@ -78,21 +78,32 @@ pnpm build
 
 ## Live Twilio TAC Mode
 
+Install the optional live LLM SDKs before starting in live mode (the default `uv sync` stays sufficient for zero-key mock mode):
+
+```bash
+cd backend
+uv sync --extra llms
+```
+
 Set credentials in `backend/.env`:
 - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PUBLIC_DOMAIN`, `TWILIO_VALIDATE_SIGNATURE=true`
 - `TWILIO_CONVERSATION_SERVICE_SID` (optional Conversation Memory service)
 - `LLM_PROVIDER=gemini|openai|anthropic` with corresponding API key
 - `REDIS_URL=redis://...` and `DATABASE_URL=postgresql://...`
 
-Point your Twilio Voice number webhook to `POST https://<your-domain>/twiml`.
+Point your Twilio Voice number webhook to `POST https://<your-domain>/twiml` and its fallback URL ("A call comes in" fails) to the Terraform output `failover_lambda_url` (or an API Gateway/signature-validating wrapper in front of `aws_lambda_function.twiml_failover`).
 
 ### Warm Handoff Specialist Conference Join
 When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`, placing the caller into an isolated `<Conference>` named `aegis-handoff-{handoff_id}` (and draining calls into unique `aegis-handoff-{CallSid}` or UUID rooms). Supervisors claiming a queued handoff via `POST /api/handoffs/{handoff_id}/claim` receive `conference_room` and `dial_status` so Twilio Flex/TaskRouter or an outbound specialist bridge can dial into that exact room; claiming twice returns HTTP `409 Conflict`.
 
 ### Production Environment Variables
-- `APP_ENV=production` **requires** `OPERATOR_API_KEY` (server refuses to start without it; `/api/*` enforces constant-time `X-API-Key`, `/ws/ops` checks `?api_key=`). Demo customer seeds run only when `APP_ENV=local`.
+- `APP_ENV=production` **requires** `OPERATOR_API_KEY` (server refuses to start without it; `/api/*` enforces constant-time `X-API-Key`, `/ws/ops` checks `?api_key=` or single-use 30s `?ticket=` issued via `POST /api/ops/ws-ticket`). Demo customer seeds run only when `APP_ENV=local`.
+- The Next.js console proxies `/api/*` through `/api/ops/[...path]` using server-only `BACKEND_INTERNAL_URL` and `OPERATOR_API_KEY` (never expose the key via `NEXT_PUBLIC_*`).
 - Full TAC SDK mode requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_API_KEY`, and `TWILIO_API_SECRET` (otherwise the server operates cleanly in `twiml_only` mode).
+
+### Terraform Secrets Bootstrap
+Before running `terraform apply`, create and populate three AWS Secrets Manager secrets and pass their ARNs as variables (`twilio_auth_token_secret_arn`, `llm_api_key_secret_arn`, `operator_api_key_secret_arn`); Terraform manages the RDS `database_url` secret version directly.
 
 ## Cloud Blueprint
 
-Production deployment manifests live in `infra/aws/terraform/` (multi-AZ VPC, ALB `idle_timeout=3600`, ECS Fargate scaling on concurrent `ActiveConnectionCount`, ElastiCache Valkey, RDS PostgreSQL Multi-AZ, Lambda TwiML failover router, Secrets Manager) plus `backend/Dockerfile`, `frontend/Dockerfile`, and `docker-compose.yml`.
+Production deployment manifests live in `infra/aws/terraform/` (multi-AZ VPC with per-AZ NAT gateways, ALB `idle_timeout=3600`, ECS Fargate autoscaling on normalized connections per running task, ElastiCache Valkey with Redis Pub/Sub cross-task ops fanout and handoff command dispatch, RDS PostgreSQL Multi-AZ, Lambda TwiML failover URL, Secrets Manager ARNs) plus `backend/Dockerfile`, `frontend/Dockerfile`, and `docker-compose.yml`.

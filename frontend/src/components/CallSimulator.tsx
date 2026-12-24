@@ -189,7 +189,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
           </div>
           <button
             type="button"
-            disabled={!sim.connected}
+            disabled={!sim.connected || !sim.streaming}
             onClick={() => sim.sendInterrupt()}
             className="ops-transition inline-flex items-center gap-1.5 rounded-[6px] border px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
             style={{

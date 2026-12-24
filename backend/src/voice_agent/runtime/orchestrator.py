@@ -7,7 +7,7 @@ from typing import Any
 
 from voice_agent.config import Settings
 from voice_agent.guardrails.fsm import CallStage, GuardrailEngine, GuardrailState
-from voice_agent.handoff.manager import HandoffManager
+from voice_agent.handoff.manager import HandoffManager, HandoffPacket
 from voice_agent.llm.provider import StreamingLLMProvider
 from voice_agent.memory.conversation_memory import CallerMemoryContext, ConversationMemoryClient
 from voice_agent.ops.bus import OpsEventBus
@@ -23,7 +23,7 @@ from voice_agent.protocol import (
     SetupEvent,
     TextTokenMessage,
 )
-from voice_agent.security.redaction import PIIRedactor
+from voice_agent.security.redaction import PIIRedactor, StreamingPIIRedactor
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.stores.durable import DurableStore
 from voice_agent.stores.hot_state import HotStateStore
@@ -98,6 +98,12 @@ class TurnOrchestrator:
         self._status = "LIVE"
         self._closed = False
         self._handoff_sent = False
+        self._handoff_in_progress = False
+        self._pending_handoff_id: str | None = None
+        self._pending_handoff_packet: HandoffPacket | None = None
+
+    def _is_terminal_or_handoff(self) -> bool:
+        return self._closed or self._handoff_sent or self._handoff_in_progress
 
     async def _emit_wire(self, msg: OutboundRelayMessage) -> None:
         payload = msg.model_dump(by_alias=True)
@@ -314,6 +320,8 @@ class TurnOrchestrator:
                 pass
 
     async def handle_interrupt(self, event: InterruptEvent) -> None:
+        if self._is_terminal_or_handoff():
+            return
         interrupted_turn = self.active_turn_id
         self.active_turn_id += 1
         await self.cancel_active_turn()
@@ -375,6 +383,8 @@ class TurnOrchestrator:
         )
 
     async def handle_dtmf(self, event: DtmfEvent) -> None:
+        if self._is_terminal_or_handoff():
+            return
         await self.cancel_active_turn()
         masked_digit = "#" if event.digit == "#" else "*"
         await self._durable.append_wire_frame(
@@ -454,6 +464,8 @@ class TurnOrchestrator:
             await self.trigger_warm_handoff("verification_lockout", urgency="HIGH")
 
     async def handle_prompt(self, event: PromptEvent) -> None:
+        if self._is_terminal_or_handoff():
+            return
         await self.cancel_active_turn()
         self.active_turn_id += 1
         turn_id = self.active_turn_id
@@ -520,6 +532,31 @@ class TurnOrchestrator:
             collected_text: list[str] = []
             tool_events: list[dict[str, Any]] = []
             pending_handoff_reason: str | None = None
+            stream_redactor = StreamingPIIRedactor()
+
+            async def _record_stream_redaction(count: int, categories: tuple[str, ...]) -> None:
+                if count <= 0:
+                    return
+                self.guardrails.record_redactions(count)
+                await self._durable.append_audit_event(
+                    self.call_sid,
+                    "PII_REDACTED",
+                    "WARN",
+                    f"Redacted {count} sensitive item(s) ({', '.join(categories)}) in outbound stream.",
+                    metadata={"categories": list(categories), "count": count},
+                )
+
+            async def _flush_stream_redactor() -> bool:
+                nonlocal first_token_ms
+                flushed = stream_redactor.flush()
+                if flushed.count > 0:
+                    await _record_stream_redaction(flushed.count, flushed.categories)
+                if not flushed.text:
+                    return True
+                if first_token_ms is None:
+                    first_token_ms = round((time.perf_counter() - turn_started) * 1000, 2)
+                collected_text.append(flushed.text)
+                return await self._emit_token(turn_id, flushed.text, last=False)
 
             with span_context(
                 "invoke_agent",
@@ -552,19 +589,27 @@ class TurnOrchestrator:
                                     return
 
                                 if chunk.type == "token" and chunk.text:
+                                    redacted_chunk = stream_redactor.feed(chunk.text)
+                                    if redacted_chunk.count > 0:
+                                        await _record_stream_redaction(
+                                            redacted_chunk.count, redacted_chunk.categories
+                                        )
+                                    if not redacted_chunk.text:
+                                        continue
                                     if first_token_ms is None:
                                         first_token_ms = round(
                                             (time.perf_counter() - turn_started) * 1000, 2
                                         )
-                                    safe_chunk = PIIRedactor.redact(chunk.text).text
-                                    collected_text.append(safe_chunk)
+                                    collected_text.append(redacted_chunk.text)
                                     emitted = await self._emit_token(
-                                        turn_id, safe_chunk, last=False
+                                        turn_id, redacted_chunk.text, last=False
                                     )
                                     if not emitted:
                                         return
 
                                 elif chunk.type == "tool_call" and chunk.tool_name:
+                                    if not await _flush_stream_redactor():
+                                        return
                                     spec = self._tools.get(chunk.tool_name)
                                     if spec is None:
                                         continue
@@ -666,7 +711,14 @@ class TurnOrchestrator:
                                         return
 
                                     if outcome.requires_handoff:
-                                        if outcome.policy_code == "ESCALATION_REQUIRED":
+                                        if outcome.policy_code == "POLICY_DENIED":
+                                            pending_handoff_reason = (
+                                                self.guardrails.state.handoff_reason
+                                                or "high_risk_account_takeover"
+                                            )
+                                        elif outcome.timed_out:
+                                            pending_handoff_reason = "runtime_error"
+                                        elif outcome.policy_code == "ESCALATION_REQUIRED":
                                             pending_handoff_reason = (
                                                 "high_value_dispute"
                                                 if outcome.tool_name == "open_fraud_dispute"
@@ -674,6 +726,9 @@ class TurnOrchestrator:
                                             )
                                         else:
                                             pending_handoff_reason = "caller_requested_human"
+                        if turn_id == self.active_turn_id and not self._closed:
+                            if not await _flush_stream_redactor():
+                                return
                 except TimeoutError:
                     await self._durable.append_audit_event(
                         self.call_sid,
@@ -780,34 +835,55 @@ class TurnOrchestrator:
         await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
 
     async def trigger_warm_handoff(self, reason_code: str, urgency: str = "HIGH") -> None:
-        if self._handoff_sent or self._closed or not self.call_sid:
+        if self._handoff_sent or self._handoff_in_progress or self._closed or not self.call_sid:
             return
-        self._handoff_sent = True
-        await self.cancel_active_turn()
-        self.guardrails.request_handoff(reason_code, "")
-        self.guardrails.mark_handoff_in_progress()
-        self._status = "HANDOFF"
-
-        packet = await self._handoff.initiate_handoff(
-            call_sid=self.call_sid,
-            reason_code=reason_code,
-            caller_masked=self.caller_masked,
-            customer_name=str(self.customer["full_name"])
-            if self.customer
-            else "Unidentified Caller",
-            guardrail=self.guardrails.state,
-            memory_entries=self.memory_context.entries,
-            executed_actions=self._executed_actions,
-            recent_turns=self._history,
-            urgency=urgency,
-        )
+        self._handoff_in_progress = True
         try:
-            await self._emit_wire(EndSessionMessage(handoffData=packet.model_dump_json()))
-        except Exception:
-            pass
-        await self._persist_call_state(ended=True)
-        await self._hot_state.delete_session(self.call_sid)
-        self._closed = True
+            await self.cancel_active_turn()
+            self.guardrails.request_handoff(reason_code, "")
+            self.guardrails.mark_handoff_in_progress()
+            self._status = "HANDOFF"
+
+            packet = self._pending_handoff_packet
+            if packet is None:
+                if self._pending_handoff_id is None:
+                    self._pending_handoff_id = f"HO-{hashlib.sha256(f'{self.call_sid}:{time.time_ns()}'.encode()).hexdigest()[:8].upper()}"
+                packet = await self._handoff.initiate_handoff(
+                    call_sid=self.call_sid,
+                    reason_code=reason_code,
+                    caller_masked=self.caller_masked,
+                    customer_name=str(self.customer["full_name"])
+                    if self.customer
+                    else "Unidentified Caller",
+                    guardrail=self.guardrails.state,
+                    memory_entries=self.memory_context.entries,
+                    executed_actions=self._executed_actions,
+                    recent_turns=self._history,
+                    urgency=urgency,
+                    handoff_id=self._pending_handoff_id,
+                )
+                self._pending_handoff_packet = packet
+
+            end_msg = EndSessionMessage(handoffData=packet.model_dump_json())
+            async with self._send_lock:
+                await self._send(end_msg)
+            self._handoff_sent = True
+            try:
+                await self._durable.append_wire_frame(
+                    self.call_sid, "outbound", end_msg.type, end_msg.model_dump(by_alias=True)
+                )
+            except Exception:
+                pass
+            try:
+                await self._persist_call_state(ended=True)
+            finally:
+                try:
+                    await self._hot_state.delete_session(self.call_sid)
+                finally:
+                    self._closed = True
+        finally:
+            if not self._handoff_sent:
+                self._handoff_in_progress = False
 
     async def close(self, *, terminal: bool = True) -> None:
         if self._closed:

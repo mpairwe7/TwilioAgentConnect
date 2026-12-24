@@ -1,12 +1,16 @@
 import asyncio
 from typing import Any
 
+import structlog
+
 from voice_agent.guardrails.fsm import RiskTier
 from voice_agent.memory.conversation_memory import ConversationMemoryClient
 from voice_agent.stores.durable import DurableStore
 from voice_agent.tools.runner import ToolSpec
 
+logger = structlog.get_logger(__name__)
 MAX_SIMULATED_DELAY_MS = 5000
+OBSERVATION_TIMEOUT_SECONDS = 0.4
 
 
 def build_fraud_domain_pack(
@@ -43,6 +47,29 @@ def build_fraud_domain_pack(
             )
         return {"transactions": txs, "flagged_count": len(flagged), "spoken_response": spoken}
 
+    async def _log_observation(
+        caller_phone: str,
+        summary: str,
+        *,
+        customer_id: str,
+        tags: list[str],
+    ) -> bool:
+        try:
+            await asyncio.wait_for(
+                memory.append_observation(
+                    caller_phone,
+                    summary,
+                    customer_id=customer_id,
+                    channel="voice",
+                    tags=tags,
+                ),
+                timeout=OBSERVATION_TIMEOUT_SECONDS,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("memory_observation_failed", error=str(exc), tags=tags)
+            return False
+
     async def freeze_card(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         await _maybe_delay(args)
         customer_id = str(ctx.get("customer_id") or "")
@@ -54,16 +81,16 @@ def build_fraud_domain_pack(
                 "requires_handoff": True,
             }
         last4 = updated["card_last4"]
-        await memory.append_observation(
+        observation_logged = await _log_observation(
             caller_phone,
             f"Card ending in {last4} frozen during voice call {ctx.get('call_sid', '')}.",
             customer_id=customer_id,
-            channel="voice",
             tags=["card_frozen", "protective_action"],
         )
         return {
             "card_last4": last4,
             "card_status": updated["card_status"],
+            "observation_logged": observation_logged,
             "spoken_response": (
                 f"Done. Your card ending in {last4} is now frozen so no new charges can go through. "
                 "Would you like me to open a dispute or order an expedited replacement card?"
@@ -84,18 +111,23 @@ def build_fraud_domain_pack(
             amount_usd=amount,
             tx_id=args.get("tx_id"),
         )
-        await memory.append_observation(
+        observation_logged = await _log_observation(
             caller_phone,
             f"Opened dispute {dispute['dispute_id']} for ${amount:,.2f} at {merchant}.",
             customer_id=customer_id,
-            channel="voice",
             tags=["dispute_opened"],
+        )
+        summary_note = (
+            "we have logged this in your case summary."
+            if observation_logged
+            else "your dispute is saved and our case timeline sync will retry shortly."
         )
         return {
             "dispute": dispute,
+            "observation_logged": observation_logged,
             "spoken_response": (
                 f"I have opened fraud dispute {dispute['dispute_id']} for ${amount:,.2f} at {merchant}. "
-                "A provisional credit review starts immediately, and we have logged this in your case summary."
+                f"A provisional credit review starts immediately, and {summary_note}"
             ),
         }
 
@@ -165,6 +197,7 @@ def build_fraud_domain_pack(
                 "to complete the freeze immediately."
             ),
             handler=freeze_card,
+            handoff_on_timeout=True,
             input_schema={
                 "type": "object",
                 "properties": {

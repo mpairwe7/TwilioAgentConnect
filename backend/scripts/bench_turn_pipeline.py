@@ -5,7 +5,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from voice_agent.config import Settings
+from voice_agent.config import isolated_mock_settings
 from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.llm.provider import DeterministicMockLLMProvider
 from voice_agent.main import create_app
@@ -36,7 +36,7 @@ async def _measure_baseline_llm(iterations: int = 20) -> tuple[float, int, int]:
 
 
 def _measure_full_guarded_turn(iterations: int = 20) -> tuple[float, int, int]:
-    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+    app = create_app(isolated_mock_settings())
     call_sid = f"CA_BENCH_{uuid.uuid4().hex[:8]}"
     latencies: list[float] = []
     errors = 0

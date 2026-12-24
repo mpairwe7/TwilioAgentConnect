@@ -95,24 +95,25 @@ export function TranscriptStream({
                     const denied =
                       tool.policy_code === "POLICY_DENIED" ||
                       tool.policy_code === "ESCALATION_REQUIRED";
-                    const timedOut = tool.timed_out;
-                    const style: React.CSSProperties = denied || timedOut
-                      ? {
-                          backgroundColor: "var(--danger-tint)",
-                          borderColor: "var(--danger-border)",
-                          color: "var(--danger)",
-                        }
-                      : tool.filler_emitted
+                    const failed = !tool.ok || tool.timed_out;
+                    const style: React.CSSProperties =
+                      denied || failed
                         ? {
-                            backgroundColor: "var(--warn-tint)",
-                            borderColor: "var(--warn-border)",
-                            color: "var(--warn)",
+                            backgroundColor: "var(--danger-tint)",
+                            borderColor: "var(--danger-border)",
+                            color: "var(--danger)",
                           }
-                        : {
-                            backgroundColor: "var(--ok-tint)",
-                            borderColor: "var(--ok-border)",
-                            color: "var(--ok)",
-                          };
+                        : tool.filler_emitted
+                          ? {
+                              backgroundColor: "var(--warn-tint)",
+                              borderColor: "var(--warn-border)",
+                              color: "var(--warn)",
+                            }
+                          : {
+                              backgroundColor: "var(--ok-tint)",
+                              borderColor: "var(--ok-border)",
+                              color: "var(--ok)",
+                            };
                     return (
                       <span
                         key={`${tool.tool_name}-${idx}`}
@@ -121,7 +122,7 @@ export function TranscriptStream({
                       >
                         {denied ? (
                           <ShieldX className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
-                        ) : timedOut ? (
+                        ) : failed ? (
                           <AlertOctagon className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
                         ) : tool.filler_emitted ? (
                           <Clock className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />

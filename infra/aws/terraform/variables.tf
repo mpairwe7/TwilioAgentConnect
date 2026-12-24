@@ -33,6 +33,26 @@ variable "twilio_account_sid" {
 variable "llm_provider" {
   type    = string
   default = "gemini"
+
+  validation {
+    condition     = contains(["gemini", "openai", "anthropic"], var.llm_provider)
+    error_message = "llm_provider must be one of gemini, openai, or anthropic."
+  }
+}
+
+variable "twilio_auth_token_secret_arn" {
+  type        = string
+  description = "ARN of an existing Secrets Manager secret holding the Twilio Auth Token."
+}
+
+variable "llm_api_key_secret_arn" {
+  type        = string
+  description = "ARN of an existing Secrets Manager secret holding the selected LLM provider API key."
+}
+
+variable "operator_api_key_secret_arn" {
+  type        = string
+  description = "ARN of an existing Secrets Manager secret holding OPERATOR_API_KEY."
 }
 
 variable "allowed_origins" {
@@ -53,7 +73,7 @@ variable "max_tasks" {
 variable "target_active_ws_per_task" {
   type        = number
   default     = 100
-  description = "Scale on concurrent WebSocket calls (ALB ActiveConnectionCount), not RPS."
+  description = "Scale on estimated concurrent WebSocket calls per running ECS task, not RPS."
 }
 
 variable "db_password" {

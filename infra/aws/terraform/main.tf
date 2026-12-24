@@ -4,7 +4,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.75"
+      version = "~> 5.75.1"
     }
     archive = {
       source  = "hashicorp/archive"
@@ -29,6 +29,11 @@ data "archive_file" "failover_lambda" {
 
 locals {
   azs = slice(data.aws_availability_zones.available.names, 0, 2)
+  llm_api_key_env_names = {
+    gemini    = "GEMINI_API_KEY"
+    openai    = "OPENAI_API_KEY"
+    anthropic = "ANTHROPIC_API_KEY"
+  }
   tags = {
     Project = var.project_name
     Stack   = "twilio-agent-connect"
@@ -80,30 +85,33 @@ resource "aws_route_table_association" "public" {
 }
 
 resource "aws_eip" "nat" {
+  count  = length(local.azs)
   domain = "vpc"
-  tags   = local.tags
+  tags   = merge(local.tags, { AZ = local.azs[count.index] })
 }
 
 resource "aws_nat_gateway" "nat" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = aws_subnet.public[0].id
+  count         = length(local.azs)
+  allocation_id = aws_eip.nat[count.index].id
+  subnet_id     = aws_subnet.public[count.index].id
   depends_on    = [aws_internet_gateway.igw]
-  tags          = local.tags
+  tags          = merge(local.tags, { AZ = local.azs[count.index] })
 }
 
 resource "aws_route_table" "private" {
+  count  = length(local.azs)
   vpc_id = aws_vpc.main.id
   route {
     cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.nat.id
+    nat_gateway_id = aws_nat_gateway.nat[count.index].id
   }
-  tags = local.tags
+  tags = merge(local.tags, { AZ = local.azs[count.index] })
 }
 
 resource "aws_route_table_association" "private" {
   count          = length(aws_subnet.private)
   subnet_id      = aws_subnet.private[count.index].id
-  route_table_id = aws_route_table.private.id
+  route_table_id = aws_route_table.private[count.index].id
 }
 
 resource "aws_security_group" "alb" {
@@ -221,6 +229,7 @@ resource "aws_elasticache_replication_group" "valkey" {
   replication_group_id       = "${var.project_name}-valkey"
   description                = "Hot session state and rate limits for Aegis Voice"
   engine                     = "valkey"
+  engine_version             = "8.0"
   node_type                  = "cache.t4g.small"
   num_cache_clusters         = 2
   automatic_failover_enabled = true
@@ -250,27 +259,13 @@ resource "aws_db_instance" "postgres" {
   password               = var.db_password
   db_subnet_group_name   = aws_db_subnet_group.postgres.name
   vpc_security_group_ids = [aws_security_group.data.id]
-  skip_final_snapshot    = false
-  tags                   = local.tags
-}
-
-resource "aws_secretsmanager_secret" "twilio_auth" {
-  name = "${var.project_name}/twilio-auth-token"
-  tags = local.tags
-}
-
-resource "aws_secretsmanager_secret" "llm_api_key" {
-  name = "${var.project_name}/llm-api-key"
-  tags = local.tags
+  skip_final_snapshot       = false
+  final_snapshot_identifier = "${var.project_name}-pg-final-snapshot"
+  tags                      = local.tags
 }
 
 resource "aws_secretsmanager_secret" "database_url" {
   name = "${var.project_name}/database-url"
-  tags = local.tags
-}
-
-resource "aws_secretsmanager_secret" "operator_api_key" {
-  name = "${var.project_name}/operator-api-key"
   tags = local.tags
 }
 
@@ -314,13 +309,19 @@ resource "aws_iam_role_policy" "task_execution_secrets" {
       Effect = "Allow"
       Action = ["secretsmanager:GetSecretValue"]
       Resource = [
-        aws_secretsmanager_secret.twilio_auth.arn,
-        aws_secretsmanager_secret.llm_api_key.arn,
+        var.twilio_auth_token_secret_arn,
+        var.llm_api_key_secret_arn,
         aws_secretsmanager_secret.database_url.arn,
-        aws_secretsmanager_secret.operator_api_key.arn,
+        var.operator_api_key_secret_arn,
       ]
     }]
   })
+}
+
+resource "aws_cloudwatch_log_group" "runtime" {
+  name              = "/ecs/${var.project_name}"
+  retention_in_days = 30
+  tags              = local.tags
 }
 
 resource "aws_ecs_task_definition" "runtime" {
@@ -336,6 +337,14 @@ resource "aws_ecs_task_definition" "runtime" {
     image       = var.container_image
     essential   = true
     stopTimeout = 120
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.runtime.name
+        "awslogs-region"        = var.aws_region
+        "awslogs-stream-prefix" = "ecs"
+      }
+    }
     portMappings = [{
       containerPort = 8000
       protocol      = "tcp"
@@ -351,10 +360,10 @@ resource "aws_ecs_task_definition" "runtime" {
       { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.valkey.primary_endpoint_address}:6379/0" }
     ]
     secrets = [
-      { name = "TWILIO_AUTH_TOKEN", valueFrom = aws_secretsmanager_secret.twilio_auth.arn },
-      { name = "GEMINI_API_KEY", valueFrom = aws_secretsmanager_secret.llm_api_key.arn },
+      { name = "TWILIO_AUTH_TOKEN", valueFrom = var.twilio_auth_token_secret_arn },
+      { name = local.llm_api_key_env_names[var.llm_provider], valueFrom = var.llm_api_key_secret_arn },
       { name = "DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn },
-      { name = "OPERATOR_API_KEY", valueFrom = aws_secretsmanager_secret.operator_api_key.arn }
+      { name = "OPERATOR_API_KEY", valueFrom = var.operator_api_key_secret_arn }
     ]
   }])
 }
@@ -366,6 +375,11 @@ resource "aws_ecs_service" "runtime" {
   launch_type     = "FARGATE"
   desired_count   = var.min_tasks
 
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+
+  health_check_grace_period_seconds  = 60
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
 
@@ -380,7 +394,7 @@ resource "aws_ecs_service" "runtime" {
     container_port   = 8000
   }
 
-  depends_on = [aws_lb_listener.https]
+  depends_on = [aws_lb_listener.https, aws_secretsmanager_secret_version.database_url]
   tags       = local.tags
 }
 
@@ -402,12 +416,45 @@ resource "aws_appautoscaling_policy" "active_connections" {
   target_tracking_scaling_policy_configuration {
     target_value = var.target_active_ws_per_task
     customized_metric_specification {
-      metric_name = "ActiveConnectionCount"
-      namespace   = "AWS/ApplicationELB"
-      statistic   = "Average"
-      dimensions {
-        name  = "LoadBalancer"
-        value = aws_lb.voice.arn_suffix
+      metrics {
+        id          = "m1"
+        return_data = false
+        metric_stat {
+          metric {
+            metric_name = "ActiveConnectionCount"
+            namespace   = "AWS/ApplicationELB"
+            dimensions {
+              name  = "LoadBalancer"
+              value = aws_lb.voice.arn_suffix
+            }
+          }
+          stat = "Sum"
+        }
+      }
+      metrics {
+        id          = "m2"
+        return_data = false
+        metric_stat {
+          metric {
+            metric_name = "RunningTaskCount"
+            namespace   = "ECS/ContainerInsights"
+            dimensions {
+              name  = "ClusterName"
+              value = aws_ecs_cluster.main.name
+            }
+            dimensions {
+              name  = "ServiceName"
+              value = aws_ecs_service.runtime.name
+            }
+          }
+          stat = "Average"
+        }
+      }
+      metrics {
+        id          = "e1"
+        expression  = "(m1 / 2) / MAX([m2, 1])"
+        label       = "ApproxActiveWsPerTask"
+        return_data = true
       }
     }
     scale_in_cooldown  = 300
@@ -441,4 +488,9 @@ resource "aws_lambda_function" "twiml_failover" {
   source_code_hash = data.archive_file.failover_lambda.output_base64sha256
   timeout          = 5
   tags             = local.tags
+}
+
+resource "aws_lambda_function_url" "twiml_failover" {
+  function_name      = aws_lambda_function.twiml_failover.function_name
+  authorization_type = "NONE"
 }

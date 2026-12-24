@@ -60,8 +60,9 @@ class HandoffManager:
         executed_actions: list[str],
         recent_turns: list[dict[str, str]],
         urgency: str = "HIGH",
+        handoff_id: str | None = None,
     ) -> HandoffPacket:
-        handoff_id = f"HO-{uuid.uuid4().hex[:8].upper()}"
+        resolved_handoff_id = handoff_id or f"HO-{uuid.uuid4().hex[:8].upper()}"
         safe_memory = (
             "; ".join(
                 PIIRedactor.redact(str(entry.get("summary", ""))).text
@@ -79,7 +80,7 @@ class HandoffManager:
         safe_actions = [PIIRedactor.redact(action).text for action in executed_actions]
 
         packet = HandoffPacket(
-            handoff_id=handoff_id,
+            handoff_id=resolved_handoff_id,
             call_sid=call_sid,
             reason_code=reason_code,
             urgency=urgency,
@@ -108,8 +109,8 @@ class HandoffManager:
             call_sid=call_sid,
             event_type="HANDOFF_INITIATED",
             severity="WARN",
-            summary=f"Warm handoff {handoff_id} queued ({reason_code}).",
-            metadata={"handoff_id": handoff_id, "urgency": urgency},
+            summary=f"Warm handoff {resolved_handoff_id} queued ({reason_code}).",
+            metadata={"handoff_id": resolved_handoff_id, "urgency": urgency},
         )
         await self._ops_bus.publish("handoff_created", record)
         return packet

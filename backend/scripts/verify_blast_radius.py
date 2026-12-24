@@ -4,7 +4,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from voice_agent.config import Settings
+from voice_agent.config import isolated_mock_settings
 from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.main import create_app
 
@@ -18,11 +18,7 @@ def main() -> int:
         if not cond:
             failures.append(label)
 
-    settings = Settings(
-        app_env="local",
-        llm_provider="mock",
-        database_url="sqlite:///:memory:",
-        redis_url="",
+    settings = isolated_mock_settings(
         tool_filler_delay_ms=120,
         tool_timeout_ms=900,
     )

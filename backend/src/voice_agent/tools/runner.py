@@ -1,6 +1,7 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +26,7 @@ class ToolSpec:
     input_schema: dict[str, Any] = field(
         default_factory=lambda: {"type": "object", "properties": {}}
     )
+    handoff_on_timeout: bool = False
 
 
 def export_tool_schemas(tools: dict[str, ToolSpec]) -> list[dict[str, Any]]:
@@ -112,10 +114,13 @@ class TimeoutToolRunner:
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
                 filler_emitted=filler_emitted,
                 timed_out=True,
+                requires_handoff=spec.handoff_on_timeout,
                 data={"timeout_ms": spec.timeout_ms},
             )
         except asyncio.CancelledError:
             tool_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await tool_task
             raise
         except Exception as exc:
             return ToolOutcome(

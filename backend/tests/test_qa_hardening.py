@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -454,3 +455,299 @@ async def test_coderabbit_fixes_conditional_claim_and_seed_gating() -> None:
         assert first.status_code == 200
         assert first.json()["conference_room"] == "aegis-handoff-HO-RACE-1"
         assert second.status_code == 409
+
+
+async def test_streaming_pii_redactor_cross_chunk_boundaries() -> None:
+    from voice_agent.llm.provider import LLMChunk
+    from voice_agent.security.redaction import StreamingPIIRedactor
+
+    redactor = StreamingPIIRedactor()
+    pieces = [
+        redactor.feed("Your CVV "),
+        redactor.feed("739 "),
+        redactor.feed("and card 4111 "),
+        redactor.feed("1111 1111 "),
+        redactor.feed("1111 "),
+        redactor.feed("plus SSN 123-"),
+        redactor.feed("45-6789."),
+        redactor.flush(),
+    ]
+    combined = "".join(p.text for p in pieces)
+    assert "739" not in combined
+    assert "4111" not in combined
+    assert "123-45-6789" not in combined
+    assert "[REDACTED_CVV]" in combined
+    assert "[REDACTED_PAN]" in combined
+    assert "[REDACTED_SSN]" in combined
+
+    for phrase, secret in (
+        ("Your CVV number is 739.", "739"),
+        ("Read card verification code is 842 please.", "842"),
+        ("My social security number is 123456789 today.", "123456789"),
+    ):
+        for split_idx in range(1, len(phrase)):
+            r = StreamingPIIRedactor()
+            out = r.feed(phrase[:split_idx]).text + r.feed(phrase[split_idx:]).text + r.flush().text
+            assert secret not in out, f"Leaked {secret!r} at split {split_idx}: {out!r}"
+
+    class _ChunkySecretLLM:
+        name = "mock-chunky"
+
+        async def stream_turn(self, **kwargs: Any) -> AsyncIterator[LLMChunk]:
+            yield LLMChunk(type="token", text="Never read CVV ")
+            yield LLMChunk(type="token", text="739 aloud.")
+            yield LLMChunk(type="done")
+
+    app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
+    call_sid = "CA_STREAM_REDACT"
+    with TestClient(app) as client:
+        app.state.llm = _ChunkySecretLLM()
+        with client.websocket_connect("/ws/conversation-relay") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "sessionId": "SES_SR",
+                    "callSid": call_sid,
+                    "from": "+15550100100",
+                    "to": "+18005550199",
+                }
+            )
+            receive_turn_frames(ws)
+            ws.send_json({"type": "prompt", "voicePrompt": "hello", "last": True})
+            frames, _ = receive_turn_frames(ws)
+            spoken = "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text")
+            assert "739" not in spoken
+            assert "[REDACTED_CVV]" in spoken
+
+
+def test_isolated_mock_settings_ignores_dirty_env(monkeypatch: Any) -> None:
+    from voice_agent.config import isolated_mock_settings
+
+    monkeypatch.setenv("TWILIO_VALIDATE_SIGNATURE", "true")
+    monkeypatch.setenv("OPERATOR_API_KEY", "prod-secret")
+    monkeypatch.setenv("TWILIO_VERIFY_SERVICE_SID", "VA1234567890")
+    monkeypatch.setenv("REDIS_URL", "redis://unreachable:6379/0")
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LLM_MODEL", "should-be-ignored")
+
+    cfg = isolated_mock_settings()
+    assert cfg.app_env == "local"
+    assert cfg.twilio_validate_signature is False
+    assert cfg.operator_api_key == ""
+    assert cfg.twilio_verify_service_sid == ""
+    assert cfg.redis_url == ""
+    assert cfg.llm_model == ""
+
+
+async def test_freeze_timeout_handoff_and_observation_failure_preservation() -> None:
+    from voice_agent.guardrails.fsm import GuardrailEngine
+    from voice_agent.stores.durable import SQLiteDurableStore
+    from voice_agent.tools.fraud_pack import build_fraud_domain_pack
+    from voice_agent.tools.runner import TimeoutToolRunner
+
+    store = SQLiteDurableStore(":memory:")
+    await store.init_schema(seed_demo=True)
+
+    class _FailingMemory:
+        async def load_context(self, caller_phone: str, customer_id: str | None = None) -> Any:
+            from voice_agent.memory.conversation_memory import CallerMemoryContext
+
+            return CallerMemoryContext(caller_phone=caller_phone)
+
+        async def append_observation(
+            self,
+            caller_phone: str,
+            summary: str,
+            *,
+            customer_id: str | None = None,
+            channel: str = "voice",
+            tags: list[str] | None = None,
+        ) -> dict[str, Any]:
+            raise RuntimeError("memory down")
+
+    tools = build_fraud_domain_pack(store, _FailingMemory(), default_timeout_ms=100)
+    runner = TimeoutToolRunner(filler_delay_ms=20, default_timeout_ms=100)
+    guardrails = GuardrailEngine()
+    guardrails.record_disclosure_spoken()
+    guardrails.submit_verification_attempt(True, "dtmf_pin")
+
+    async def _noop_filler(_: str) -> None:
+        return None
+
+    ctx = {"call_sid": "CA_OBS", "caller_phone": "+15550100100", "customer_id": "cust_maya_lin"}
+    read_timeout = await runner.execute(
+        tools["get_recent_transactions"], {"simulate_delay_ms": 400}, ctx, guardrails, _noop_filler
+    )
+    assert read_timeout.timed_out
+    assert read_timeout.requires_handoff is False
+
+    freeze_timeout = await runner.execute(
+        tools["freeze_card"], {"simulate_delay_ms": 400}, ctx, guardrails, _noop_filler
+    )
+    assert freeze_timeout.timed_out
+    assert freeze_timeout.requires_handoff is True
+
+    freeze_ok = await runner.execute(tools["freeze_card"], {}, ctx, guardrails, _noop_filler)
+    assert freeze_ok.ok
+    assert freeze_ok.data["card_status"] == "FROZEN"
+    assert freeze_ok.data["observation_logged"] is False
+
+    dispute_ok = await runner.execute(
+        tools["open_fraud_dispute"],
+        {"merchant": "Shop", "amount_usd": 120.0},
+        ctx,
+        guardrails,
+        _noop_filler,
+    )
+    assert dispute_ok.ok
+    assert dispute_ok.data["observation_logged"] is False
+    assert dispute_ok.data["dispute"]["dispute_id"].startswith("DSP-")
+    await store.close()
+
+
+async def test_handoff_retry_reuses_id_and_rejects_post_handoff_dtmf() -> None:
+    from voice_agent.handoff.manager import HandoffManager
+    from voice_agent.llm.provider import DeterministicMockLLMProvider
+    from voice_agent.memory.conversation_memory import LocalCanonicalMemoryClient
+    from voice_agent.ops.bus import OpsEventBus
+    from voice_agent.protocol import DtmfEvent, SetupEvent
+    from voice_agent.runtime.orchestrator import TurnOrchestrator
+    from voice_agent.services.twilio_trust import CallerTrustService
+    from voice_agent.stores.durable import SQLiteDurableStore
+    from voice_agent.stores.hot_state import InMemoryHotStateStore
+    from voice_agent.tools.fraud_pack import build_fraud_domain_pack
+    from voice_agent.tools.runner import TimeoutToolRunner
+
+    cfg = Settings(database_url="sqlite:///:memory:", llm_provider="mock")
+    durable = SQLiteDurableStore(":memory:")
+    await durable.init_schema(seed_demo=True)
+    hot = InMemoryHotStateStore()
+    mem = LocalCanonicalMemoryClient(durable)
+    bus = OpsEventBus()
+    real_handoff = HandoffManager(durable, bus)
+    seen_ids: list[str] = []
+    attempts = 0
+
+    class _FlakyHandoff(HandoffManager):
+        async def initiate_handoff(self, **kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            seen_ids.append(str(kwargs.get("handoff_id") or ""))
+            if attempts == 1:
+                raise RuntimeError("transient db error")
+            return await real_handoff.initiate_handoff(**kwargs)
+
+    orch = TurnOrchestrator(
+        settings=cfg,
+        hot_state=hot,
+        durable=durable,
+        memory=mem,
+        trust=CallerTrustService(cfg),
+        llm=DeterministicMockLLMProvider(),
+        tool_runner=TimeoutToolRunner(),
+        tools=build_fraud_domain_pack(durable, mem),
+        handoff_manager=_FlakyHandoff(durable, bus),
+        ops_bus=bus,
+        send_fn=lambda _msg: asyncio.sleep(0),
+    )
+    await orch.handle_setup(
+        SetupEvent(
+            type="setup",
+            sessionId="SES_RETRY",
+            callSid="CA_RETRY",
+            **{"from": "+15550100100", "to": "+18005550199"},
+        )
+    )
+    import pytest
+
+    with pytest.raises(RuntimeError, match="transient db error"):
+        await orch.trigger_warm_handoff("runtime_error")
+    await orch.trigger_warm_handoff("runtime_error")
+    assert len(seen_ids) == 2 and seen_ids[0] == seen_ids[1] and seen_ids[0]
+
+    before = await durable.get_call_detail("CA_RETRY")
+    assert before is not None and before["ended_at"] is not None
+    await orch.handle_dtmf(DtmfEvent(type="dtmf", digit="4"))
+    after = await durable.get_call_detail("CA_RETRY")
+    assert after is not None and after["ended_at"] == before["ended_at"]
+    await durable.close()
+
+
+async def test_drain_bounds_stalled_handoff_and_remote_bus_dispatch() -> None:
+    import time
+
+    from voice_agent.ops.bus import OpsEventBus
+    from voice_agent.runtime.drain import DrainController
+
+    drain = DrainController()
+
+    async def _stalled(_: str) -> None:
+        await asyncio.sleep(10)
+
+    drain.register("CA_STALL", _stalled)
+    started = time.monotonic()
+    count = await drain.wait_or_handoff(timeout_seconds=0.01, handoff_timeout_seconds=0.08)
+    assert count == 1
+    assert time.monotonic() - started < 1.0
+
+    called: list[str] = []
+
+    async def _owned(reason: str) -> None:
+        called.append(reason)
+
+    drain.register("CA_REMOTE", _owned)
+    assert (
+        await drain._handle_remote_command(
+            json.dumps({"call_sid": "CA_REMOTE", "reason_code": "supervisor_takeover"})
+        )
+        is True
+    )
+    assert called == ["supervisor_takeover"]
+    assert (
+        await drain._handle_remote_command(
+            json.dumps({"call_sid": "CA_OTHER", "reason_code": "supervisor_takeover"})
+        )
+        is False
+    )
+
+    received: list[dict[str, Any]] = []
+
+    class _FakeWS:
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, msg: dict[str, Any]) -> None:
+            received.append(msg)
+
+    bus = OpsEventBus()
+    await bus.connect(_FakeWS())
+    await bus._handle_remote_message(json.dumps({"type": "call_updated", "payload": {"x": 1}}))
+    assert received == [{"type": "call_updated", "payload": {"x": 1}}]
+
+
+def test_ops_ws_ticket_single_use_auth() -> None:
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    app = create_app(
+        Settings(
+            app_env="production",
+            database_url="sqlite:///:memory:",
+            operator_api_key="top-secret-key",
+        )
+    )
+    with TestClient(app) as client:
+        denied = client.post("/api/ops/ws-ticket")
+        assert denied.status_code == 401
+
+        ticket_resp = client.post("/api/ops/ws-ticket", headers={"X-API-Key": "top-secret-key"})
+        assert ticket_resp.status_code == 200
+        ticket = ticket_resp.json()["ticket"]
+
+        with client.websocket_connect(f"/ws/ops?ticket={ticket}"):
+            pass
+
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(f"/ws/ops?ticket={ticket}"):
+                pass
+        assert exc_info.value.code == 1008

@@ -24,6 +24,10 @@ class HotStateStore(Protocol):
 
     async def increment_rate_limit(self, key: str, window_seconds: int = 60) -> int: ...
 
+    async def issue_ticket(self, token: str, ttl_seconds: int = 30) -> None: ...
+
+    async def consume_ticket(self, token: str) -> bool: ...
+
     async def list_active_call_sids(self) -> list[str]: ...
 
     async def close(self) -> None: ...
@@ -33,6 +37,7 @@ class InMemoryHotStateStore:
     def __init__(self) -> None:
         self._sessions: dict[str, tuple[float, dict[str, Any]]] = {}
         self._rate_limits: dict[str, tuple[float, int]] = {}
+        self._tickets: dict[str, float] = {}
 
     def _evict_expired(self) -> None:
         now = time.monotonic()
@@ -42,6 +47,9 @@ class InMemoryHotStateStore:
         expired_rates = [k for k, (exp, _) in self._rate_limits.items() if exp <= now]
         for key in expired_rates:
             del self._rate_limits[key]
+        expired_tickets = [t for t, exp in self._tickets.items() if exp <= now]
+        for token in expired_tickets:
+            del self._tickets[token]
 
     async def get_session(self, call_sid: str) -> dict[str, Any] | None:
         self._evict_expired()
@@ -70,6 +78,14 @@ class InMemoryHotStateStore:
         self._rate_limits[key] = (expires_at, next_count)
         return next_count
 
+    async def issue_ticket(self, token: str, ttl_seconds: int = 30) -> None:
+        self._evict_expired()
+        self._tickets[token] = time.monotonic() + ttl_seconds
+
+    async def consume_ticket(self, token: str) -> bool:
+        self._evict_expired()
+        return self._tickets.pop(token, None) is not None
+
     async def list_active_call_sids(self) -> list[str]:
         self._evict_expired()
         return sorted(self._sessions.keys())
@@ -77,11 +93,13 @@ class InMemoryHotStateStore:
     async def close(self) -> None:
         self._sessions.clear()
         self._rate_limits.clear()
+        self._tickets.clear()
 
 
 class RedisHotStateStore:
     SESSION_PREFIX = "aegis:session:"
     RATE_PREFIX = "aegis:ratelimit:"
+    TICKET_PREFIX = "aegis:wsticket:"
 
     def __init__(self, redis_url: str) -> None:
         self._client: Redis = Redis.from_url(redis_url, decode_responses=True)
@@ -110,6 +128,13 @@ class RedisHotStateStore:
         script = self._client.register_script(_RATE_LIMIT_LUA)
         result = await script(keys=[namespaced], args=[str(window_seconds)])
         return int(result)
+
+    async def issue_ticket(self, token: str, ttl_seconds: int = 30) -> None:
+        await self._client.set(f"{self.TICKET_PREFIX}{token}", "1", ex=ttl_seconds)
+
+    async def consume_ticket(self, token: str) -> bool:
+        consumed = await self._client.getdel(f"{self.TICKET_PREFIX}{token}")
+        return consumed == "1"
 
     async def list_active_call_sids(self) -> list[str]:
         results: list[str] = []
