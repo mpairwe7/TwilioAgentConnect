@@ -1,70 +1,145 @@
-@import url("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Public+Sans:wght@400;500;600;700&display=swap");
 @import "tailwindcss";
 
 :root {
+  color-scheme: light;
+
+  --p-slate-0: #ffffff;
+  --p-slate-50: #f7f8fa;
+  --p-slate-100: #eef1f5;
+  --p-slate-150: #e5eaf0;
+  --p-slate-200: #d8dfe8;
+  --p-slate-300: #94a3b8;
+  --p-slate-400: #94a3b8;
+  --p-slate-500: #8ea0b8;
+  --p-slate-600: #526071;
+  --p-slate-800: #1e2631;
+  --p-slate-850: #161b22;
+  --p-slate-900: #11161d;
+  --p-slate-950: #0e1117;
+  --p-ink-950: #0f172a;
+  --p-ink-700: #475569;
+
+  --p-cobalt-50: #eff6ff;
+  --p-cobalt-400: #60a5fa;
+  --p-cobalt-600: #2563eb;
+  --p-cobalt-700: #1d4ed8;
+  --p-cobalt-800: #1e40af;
+  --p-cobalt-950: #172554;
+
+  --p-emerald-50: #ecfdf5;
+  --p-emerald-200: #a7f3d0;
+  --p-emerald-400: #34d399;
+  --p-emerald-700: #047857;
+  --p-emerald-800: #065f46;
+  --p-emerald-950: #06281e;
+
+  --p-amber-50: #fffbeb;
+  --p-amber-200: #fde68a;
+  --p-amber-400: #fbbf24;
+  --p-amber-800: #92400e;
+  --p-amber-950: #2d1c05;
+
+  --p-crimson-50: #fef2f2;
+  --p-crimson-200: #fecaca;
+  --p-crimson-400: #f87171;
+  --p-crimson-700: #b91c1c;
+  --p-crimson-800: #991b1b;
+  --p-crimson-950: #2c0f0f;
+
   --font-public-sans: "Public Sans";
   --font-jetbrains-mono: "JetBrains Mono";
-  --bg-canvas: #f7f8fa;
-  --bg-surface: #ffffff;
-  --bg-rail: #eef1f5;
-  --bg-hover: #e5eaf0;
-  --border-rule: #d8dfe8;
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
+  --bg-canvas: var(--p-slate-50);
+  --bg-surface: var(--p-slate-0);
+  --bg-rail: var(--p-slate-100);
+  --bg-hover: var(--p-slate-150);
+  --bg-active: #dbe3ee;
+  --border-rule: var(--p-slate-200);
+  --border-strong: var(--p-slate-300);
+  --text-primary: var(--p-ink-950);
+  --text-secondary: var(--p-ink-700);
+  --text-muted: var(--p-slate-600);
 
-  --accent: #1d4ed8;
-  --accent-hover: #1e40af;
-  --accent-tint: #eff6ff;
-  --accent-text: #1d4ed8;
+  --accent: var(--p-cobalt-700);
+  --accent-hover: var(--p-cobalt-800);
+  --accent-tint: var(--p-cobalt-50);
+  --accent-text: var(--p-cobalt-700);
 
-  --ok: #047857;
-  --ok-tint: #ecfdf5;
-  --ok-border: #a7f3d0;
+  --ok: var(--p-emerald-700);
+  --ok-tint: var(--p-emerald-50);
+  --ok-border: var(--p-emerald-200);
 
-  --warn: #b45309;
-  --warn-tint: #fffbeb;
-  --warn-border: #fde68a;
+  --warn: var(--p-amber-800);
+  --warn-tint: var(--p-amber-50);
+  --warn-border: var(--p-amber-200);
 
-  --danger: #b91c1c;
-  --danger-tint: #fef2f2;
-  --danger-border: #fecaca;
+  --danger: var(--p-crimson-700);
+  --danger-tint: var(--p-crimson-50);
+  --danger-border: var(--p-crimson-200);
+  --danger-active-bg: #fee2e2;
+  --danger-active-text: var(--p-crimson-800);
 
-  --ring-focus: #1d4ed8;
+  --ring-focus: var(--p-cobalt-700);
+  --ops-radius-md: 6px;
 }
 
 :root[data-theme="dark"] {
-  --bg-canvas: #0e1117;
-  --bg-surface: #161b22;
-  --bg-rail: #11161d;
-  --bg-hover: #1e2631;
-  --border-rule: #2a3340;
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #7c8ea5;
+  color-scheme: dark;
 
-  --accent: #2563eb;
-  --accent-hover: #3b82f6;
-  --accent-tint: #172554;
+  --bg-canvas: var(--p-slate-950);
+  --bg-surface: var(--p-slate-850);
+  --bg-rail: var(--p-slate-900);
+  --bg-hover: var(--p-slate-800);
+  --bg-active: #273241;
+  --border-rule: #2a3340;
+  --border-strong: #64748b;
+  --text-primary: #f1f5f9;
+  --text-secondary: var(--p-slate-400);
+  --text-muted: var(--p-slate-500);
+
+  --accent: var(--p-cobalt-600);
+  --accent-hover: var(--p-cobalt-700);
+  --accent-tint: var(--p-cobalt-950);
   --accent-text: #93c5fd;
 
-  --ok: #34d399;
-  --ok-tint: #06281e;
-  --ok-border: #065f46;
+  --ok: var(--p-emerald-400);
+  --ok-tint: var(--p-emerald-950);
+  --ok-border: var(--p-emerald-800);
 
-  --warn: #fbbf24;
-  --warn-tint: #2d1c05;
-  --warn-border: #92400e;
+  --warn: var(--p-amber-400);
+  --warn-tint: var(--p-amber-950);
+  --warn-border: var(--p-amber-800);
 
-  --danger: #f87171;
-  --danger-tint: #2c0f0f;
-  --danger-border: #991b1b;
+  --danger: var(--p-crimson-400);
+  --danger-tint: var(--p-crimson-950);
+  --danger-border: var(--p-crimson-800);
+  --danger-active-bg: #450a0a;
+  --danger-active-text: #fca5a5;
 
-  --ring-focus: #60a5fa;
+  --ring-focus: var(--p-cobalt-400);
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border-rule: #475569;
+    --border-strong: #0f172a;
+    --text-secondary: #1e293b;
+    --text-muted: #334155;
+  }
+
+  :root[data-theme="dark"] {
+    --border-rule: #94a3b8;
+    --border-strong: #f1f5f9;
+    --text-secondary: #e2e8f0;
+    --text-muted: #cbd5e1;
+  }
 }
 
 * {
   box-sizing: border-box;
+}
+
+html {
+  scroll-padding-top: 64px;
 }
 
 html,
@@ -75,6 +150,8 @@ body {
   color: var(--text-primary);
   font-family: var(--font-public-sans), "Public Sans", system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
 
 ::selection {
@@ -82,9 +159,35 @@ body {
   color: var(--accent-text);
 }
 
+input,
+textarea,
+select {
+  caret-color: var(--accent);
+}
+
 :focus-visible {
   outline: 2px solid var(--ring-focus);
   outline-offset: 2px;
+}
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 60;
+  transform: translateY(-140%);
+  padding: 0.5rem 0.875rem;
+  border-radius: var(--ops-radius-md);
+  border: 1px solid var(--accent);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  transform: translateY(0);
 }
 
 .font-mono-tech {
@@ -109,4 +212,123 @@ textarea {
     border-color 150ms ease-out,
     color 150ms ease-out,
     opacity 150ms ease-out;
+}
+
+.ops-touch-target {
+  min-height: 28px;
+}
+
+.ops-btn-primary {
+  background-color: var(--accent);
+  color: #ffffff;
+  border: 1px solid transparent;
+}
+
+.ops-btn-primary:active:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.ops-btn-secondary {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-rule);
+}
+
+.ops-btn-secondary:active:not(:disabled) {
+  background-color: var(--bg-active);
+}
+
+.ops-btn-danger {
+  background-color: var(--danger-tint);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+
+.ops-btn-danger:active:not(:disabled) {
+  background-color: var(--danger-active-bg);
+  color: var(--danger-active-text);
+}
+
+.ops-row-btn:active:not(:disabled) {
+  background-color: var(--bg-active);
+}
+
+.ops-chip-btn {
+  min-height: 28px;
+}
+
+@media (hover: hover) {
+  .ops-btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+  }
+
+  .ops-btn-secondary:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
+  .ops-btn-danger:hover:not(:disabled) {
+    border-color: var(--danger);
+  }
+
+  .ops-row-btn:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+  }
+
+  .ops-chip-btn:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+}
+
+@media (pointer: coarse) {
+  .ops-touch-target,
+  .ops-chip-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ops-transition {
+    transition-duration: 0ms;
+  }
+
+  .animate-pulse {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  [aria-current="page"]:not(:focus-visible),
+  [aria-current="true"]:not(:focus-visible),
+  [aria-current="step"]:not(:focus-visible),
+  [aria-selected="true"]:not(:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .wf-seg-guardrail {
+    border: 2px solid CanvasText;
+    background-color: Highlight;
+  }
+
+  .wf-seg-tool {
+    border: 2px dashed CanvasText;
+    background-color: Canvas;
+  }
+
+  .wf-seg-stream {
+    border: 2px dotted CanvasText;
+    background-color: CanvasText;
+  }
+
+  .wf-marker {
+    background-color: Highlight;
+    border-left: 2px solid CanvasText;
+  }
 }

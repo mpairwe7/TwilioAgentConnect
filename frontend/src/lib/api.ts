@@ -20,6 +20,16 @@ export function toWsUrl(path: string): string {
   return `${base}${path}`;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const proxyPath = `/api/ops${path.replace(/^\/api/, "")}`;
   const res = await fetch(proxyPath, {
@@ -32,12 +42,37 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`${res.status}: ${detail || res.statusText}`);
+    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+async function fetchAuthJson<T>(init?: RequestInit): Promise<T> {
+  const res = await fetch("/api/ops-auth", {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => res.statusText);
+    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
   }
   return (await res.json()) as T;
 }
 
 export const api = {
+  getOpsAuthStatus: () =>
+    fetchAuthJson<{ authenticated: boolean; auth_required: boolean }>({ method: "GET" }),
+  signInOps: (token: string) =>
+    fetchAuthJson<{ authenticated: boolean; auth_required: boolean }>({
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  signOutOps: () =>
+    fetchAuthJson<{ authenticated: boolean; auth_required: boolean }>({ method: "DELETE" }),
   getStatus: () => fetchJson<SystemStatus>("/api/system/status"),
   listCalls: (statusFilter?: string) => {
     const qs =
@@ -78,14 +113,24 @@ export const api = {
     }),
 };
 
-export function useOpsStream(onEvent: (event: OpsEvent) => void): {
+export function useOpsStream(
+  onEvent: (event: OpsEvent) => void,
+  options?: { enabled?: boolean; onAuthRequired?: () => void },
+): {
   connected: boolean;
 } {
+  const enabled = options?.enabled ?? true;
   const [connected, setConnected] = useState(false);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
+  const onAuthRequiredRef = useRef(options?.onAuthRequired);
+  onAuthRequiredRef.current = options?.onAuthRequired;
 
   useEffect(() => {
+    if (!enabled) {
+      setConnected(false);
+      return;
+    }
     let active = true;
     let attempt = 0;
     let socket: WebSocket | null = null;
@@ -108,7 +153,13 @@ export function useOpsStream(onEvent: (event: OpsEvent) => void): {
         const res = await api.createOpsWsTicket();
         if (!active) return;
         ticket = res.ticket || "";
-      } catch {
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setConnected(false);
+          onAuthRequiredRef.current?.();
+          return;
+        }
         scheduleReconnect();
         return;
       }
@@ -147,7 +198,7 @@ export function useOpsStream(onEvent: (event: OpsEvent) => void): {
       if (timer) clearTimeout(timer);
       socket?.close();
     };
-  }, []);
+  }, [enabled]);
 
   return { connected };
 }
@@ -170,6 +221,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   const socketRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [canInterrupt, setCanInterrupt] = useState(false);
   const [callSid, setCallSid] = useState<string | null>(null);
   const [messages, setMessages] = useState<SimulatorMessage[]>([]);
   const [frames, setFrames] = useState<RelayWireFrame[]>([]);
@@ -177,10 +229,16 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   const [handoffData, setHandoffData] = useState<string | null>(null);
   const assistantTextRef = useRef("");
   const streamingRef = useRef(false);
+  const canInterruptRef = useRef(false);
 
   const updateStreaming = useCallback((value: boolean) => {
     streamingRef.current = value;
     setStreaming(value);
+  }, []);
+
+  const updateCanInterrupt = useCallback((value: boolean) => {
+    canInterruptRef.current = value;
+    setCanInterrupt(value);
   }, []);
 
   const pushFrame = useCallback(
@@ -203,7 +261,8 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
     socketRef.current = null;
     setConnected(false);
     updateStreaming(false);
-  }, [updateStreaming]);
+    updateCanInterrupt(false);
+  }, [updateCanInterrupt, updateStreaming]);
 
   useEffect(() => () => disconnect(), [disconnect]);
 
@@ -259,6 +318,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
           if (token) {
             assistantTextRef.current += token;
             const textSnapshot = assistantTextRef.current;
+            updateCanInterrupt(!last);
             setMessages((prev) => {
               const tail = prev[prev.length - 1];
               if (tail && tail.role === "assistant" && tail.streaming) {
@@ -275,6 +335,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
               ];
             });
           } else if (last) {
+            updateCanInterrupt(false);
             setMessages((prev) => {
               const tail = prev[prev.length - 1];
               if (tail && tail.role === "assistant" && tail.streaming) {
@@ -285,11 +346,13 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
           }
           if (last) {
             assistantTextRef.current = "";
+            updateCanInterrupt(false);
           }
         } else if (type === "end") {
           const rawHandoff = String(payload.handoffData ?? "{}");
           setHandoffData(rawHandoff);
           updateStreaming(false);
+          updateCanInterrupt(false);
           setMessages((prev) => [
             ...prev,
             {
@@ -311,9 +374,10 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         if (socketRef.current !== ws) return;
         setConnected(false);
         updateStreaming(false);
+        updateCanInterrupt(false);
       };
     },
-    [disconnect, onCallStarted, pushFrame, updateStreaming],
+    [disconnect, onCallStarted, pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   const sendPrompt = useCallback(
@@ -321,6 +385,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       const trimmed = text.trim();
       if (!trimmed || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
       assistantTextRef.current = "";
+      updateCanInterrupt(false);
       const payload = { type: "prompt", voicePrompt: trimmed, lang: "en-US", last: true };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "prompt", payload);
@@ -330,7 +395,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         { id: `u_${Date.now()}`, role: "user", text: trimmed },
       ]);
     },
-    [pushFrame, updateStreaming],
+    [pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   const sendDtmf = useCallback(
@@ -339,6 +404,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       const wasStreaming = streamingRef.current;
       assistantTextRef.current = "";
       updateStreaming(false);
+      updateCanInterrupt(false);
       const payload = { type: "dtmf", digit };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "dtmf", payload);
@@ -352,13 +418,13 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         return next;
       });
     },
-    [pushFrame, updateStreaming],
+    [pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   const sendInterrupt = useCallback(
     (utteranceOverride?: string) => {
       if (
-        !streamingRef.current ||
+        !canInterruptRef.current ||
         !socketRef.current ||
         socketRef.current.readyState !== WebSocket.OPEN
       ) {
@@ -375,6 +441,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "interrupt", payload);
       updateStreaming(false);
+      updateCanInterrupt(false);
       assistantTextRef.current = "";
       setMessages((prev) => {
         const tail = prev[prev.length - 1];
@@ -387,12 +454,13 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         return prev;
       });
     },
-    [pushFrame, updateStreaming],
+    [pushFrame, updateCanInterrupt, updateStreaming],
   );
 
   return {
     connected,
     streaming,
+    canInterrupt,
     callSid,
     messages,
     frames,

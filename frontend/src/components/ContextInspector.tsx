@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Check, Copy, Database, History, Radio } from "lucide-react";
 import type { CallDetail } from "@/lib/types";
 
@@ -9,6 +9,8 @@ type InspectorTab = "memory" | "audit" | "wire";
 interface ContextInspectorProps {
   call: CallDetail;
 }
+
+const INSPECTOR_TABS: InspectorTab[] = ["memory", "audit", "wire"];
 
 function severityStyle(severity: string): React.CSSProperties {
   if (severity === "ERROR") {
@@ -32,23 +34,53 @@ function severityStyle(severity: string): React.CSSProperties {
   };
 }
 
-export function ContextInspector({ call }: ContextInspectorProps) {
+export const ContextInspector = memo(function ContextInspector({ call }: ContextInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>("memory");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyAnnouncement, setCopyAnnouncement] = useState("");
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copySeqRef = useRef(0);
+  const tabRefs = useRef<Record<InspectorTab, HTMLButtonElement | null>>({
+    memory: null,
+    audit: null,
+    wire: null,
+  });
 
-  const handleCopy = async (id: string, payload: Record<string, unknown>) => {
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+
+  const handleCopy = async (id: string, frameType: string, payload: Record<string, unknown>) => {
     try {
       await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
       setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 1500);
+      copySeqRef.current += 1;
+      setCopyAnnouncement(`Copied ${frameType} frame JSON (#${copySeqRef.current}).`);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 1500);
     } catch {
       // Clipboard may be unavailable outside HTTPS/localhost.
     }
   };
 
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, current: InspectorTab) => {
+    const idx = INSPECTOR_TABS.indexOf(current);
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % INSPECTOR_TABS.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = INSPECTOR_TABS.length - 1;
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      const nextTab = INSPECTOR_TABS[nextIdx];
+      setTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  };
+
   return (
     <aside
-      className="flex w-full shrink-0 flex-col border-t xl:h-[calc(100vh-52px)] xl:w-[360px] xl:border-t-0 xl:border-l"
+      className="flex w-full shrink-0 flex-col border-t xl:h-[calc(100dvh-52px)] xl:w-[360px] xl:border-t-0 xl:border-l"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-rule)",
@@ -56,7 +88,7 @@ export function ContextInspector({ call }: ContextInspectorProps) {
       aria-label="Context inspector"
     >
       <div
-        className="flex items-center gap-1 border-b px-3 py-2"
+        className="flex items-center gap-1 overflow-x-auto border-b px-2 py-2"
         style={{
           backgroundColor: "var(--bg-rail)",
           borderColor: "var(--border-rule)",
@@ -76,11 +108,18 @@ export function ContextInspector({ call }: ContextInspectorProps) {
           return (
             <button
               key={item.id}
+              ref={(el) => {
+                tabRefs.current[item.id] = el;
+              }}
+              id={`inspector-tab-${item.id}`}
               type="button"
               role="tab"
+              tabIndex={active ? 0 : -1}
               aria-selected={active}
+              aria-controls={`inspector-panel-${item.id}`}
               onClick={() => setTab(item.id)}
-              className="ops-transition flex flex-1 items-center justify-center gap-1 rounded-[5px] border px-2 py-1 text-[12px] font-medium whitespace-nowrap"
+              onKeyDown={(e) => handleTabKeyDown(e, item.id)}
+              className="ops-transition ops-touch-target ops-row-btn flex shrink-0 items-center justify-center gap-1 rounded-[5px] border px-2 py-1 text-[12px] font-medium whitespace-nowrap"
               style={{
                 backgroundColor: active ? "var(--bg-surface)" : "transparent",
                 borderColor: active ? "var(--border-rule)" : "transparent",
@@ -97,7 +136,17 @@ export function ContextInspector({ call }: ContextInspectorProps) {
         })}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3">
+      <div aria-live="polite" className="sr-only">
+        {copyAnnouncement}
+      </div>
+
+      <div
+        id={`inspector-panel-${tab}`}
+        role="tabpanel"
+        aria-labelledby={`inspector-tab-${tab}`}
+        tabIndex={0}
+        className="flex-1 overflow-y-auto p-3"
+      >
         {tab === "memory" && (
           <div className="space-y-2.5">
             {call.memory_entries.length === 0 ? (
@@ -206,14 +255,10 @@ export function ContextInspector({ call }: ContextInspectorProps) {
                       </span>
                       <button
                         type="button"
-                        onClick={() => handleCopy(frameId, frame.payload)}
+                        onClick={() => handleCopy(frameId, frame.frame_type, frame.payload)}
                         aria-label={`Copy ${frame.frame_type} frame JSON`}
-                        className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 text-[10px]"
-                        style={{
-                          backgroundColor: "var(--bg-surface)",
-                          borderColor: "var(--border-rule)",
-                          color: "var(--text-secondary)",
-                        }}
+                        className="ops-transition ops-touch-target ops-btn-secondary inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[10px]"
+                        style={{ color: "var(--text-secondary)" }}
                       >
                         {copiedId === frameId ? (
                           <Check className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
@@ -238,4 +283,4 @@ export function ContextInspector({ call }: ContextInspectorProps) {
       </div>
     </aside>
   );
-}
+});

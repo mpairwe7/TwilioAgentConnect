@@ -713,11 +713,17 @@ async def test_drain_bounds_stalled_handoff_and_remote_bus_dispatch() -> None:
     received: list[dict[str, Any]] = []
 
     class _FakeWS:
+        def __init__(self) -> None:
+            self.closed_codes: list[int] = []
+
         async def accept(self) -> None:
             return None
 
         async def send_json(self, msg: dict[str, Any]) -> None:
             received.append(msg)
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed_codes.append(code)
 
     bus = OpsEventBus()
     await bus.connect(_FakeWS())
@@ -751,3 +757,361 @@ def test_ops_ws_ticket_single_use_auth() -> None:
             with client.websocket_connect(f"/ws/ops?ticket={ticket}"):
                 pass
         assert exc_info.value.code == 1008
+
+
+async def test_interrupted_high_value_dispute_preserves_exact_reason_code() -> None:
+    from voice_agent.handoff.manager import HandoffManager
+    from voice_agent.llm.provider import DeterministicMockLLMProvider
+    from voice_agent.memory.conversation_memory import LocalCanonicalMemoryClient
+    from voice_agent.ops.bus import OpsEventBus
+    from voice_agent.protocol import OutboundRelayMessage, PromptEvent, SetupEvent
+    from voice_agent.runtime.orchestrator import TurnOrchestrator
+    from voice_agent.services.twilio_trust import CallerTrustService
+    from voice_agent.stores.durable import SQLiteDurableStore
+    from voice_agent.stores.hot_state import InMemoryHotStateStore
+    from voice_agent.tools.fraud_pack import build_fraud_domain_pack
+    from voice_agent.tools.runner import TimeoutToolRunner
+
+    cfg = Settings(database_url="sqlite:///:memory:", llm_provider="mock")
+    durable = SQLiteDurableStore(":memory:")
+    await durable.init_schema(seed_demo=True)
+    mem = LocalCanonicalMemoryClient(durable)
+    bus = OpsEventBus()
+    emitted: list[OutboundRelayMessage] = []
+
+    async def _capture(msg: OutboundRelayMessage) -> None:
+        emitted.append(msg)
+
+    orch = TurnOrchestrator(
+        settings=cfg,
+        hot_state=InMemoryHotStateStore(),
+        durable=durable,
+        memory=mem,
+        trust=CallerTrustService(cfg),
+        llm=DeterministicMockLLMProvider(),
+        tool_runner=TimeoutToolRunner(),
+        tools=build_fraud_domain_pack(durable, mem),
+        handoff_manager=HandoffManager(durable, bus),
+        ops_bus=bus,
+        send_fn=_capture,
+    )
+    await orch.handle_setup(
+        SetupEvent(
+            type="setup",
+            sessionId="SES_IHVD",
+            callSid="CA_INT_HVD",
+            **{"from": "+15550100100", "to": "+18005550199"},
+        )
+    )
+    orch.guardrails.submit_verification_attempt(True, "dtmf_pin")
+    orch.guardrails.request_handoff(
+        reason_code="high_value_dispute",
+        summary="Dispute of $4,200.00 exceeds automated authority limit.",
+    )
+    await orch.handle_prompt(
+        PromptEvent(type="prompt", voicePrompt="Okay dispute $1,200 instead", last=True)
+    )
+    assert orch._active_task is not None
+    await orch._active_task
+    end_msgs = [m for m in emitted if m.type == "end"]
+    assert len(end_msgs) == 1
+    packet = json.loads(end_msgs[0].handoff_data)
+    assert packet["reason_code"] == "high_value_dispute"
+    assert "$2,500" in packet["recommended_next_step"]
+    await durable.close()
+
+
+async def test_ops_bus_closes_stalled_subscriber_socket() -> None:
+    from voice_agent.ops.bus import OpsEventBus
+
+    class _StalledWS:
+        def __init__(self) -> None:
+            self.closed_codes: list[int] = []
+
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, data: Any) -> None:
+            await asyncio.sleep(5)
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed_codes.append(code)
+
+    stalled = _StalledWS()
+    bus = OpsEventBus(send_timeout_seconds=0.05)
+    await bus.connect(stalled)
+    await bus.publish("call_updated", {"call_sid": "CA_1"})
+    assert bus.subscriber_count == 0
+    assert stalled.closed_codes == [1011]
+
+
+def test_non_local_twilio_creds_require_signature_validation_and_pending_drain_slot() -> None:
+    import pytest
+
+    with pytest.raises(RuntimeError, match="TWILIO_VALIDATE_SIGNATURE"):
+        with TestClient(
+            create_app(
+                Settings(
+                    app_env="staging",
+                    database_url="sqlite:///:memory:",
+                    operator_api_key="op-key",
+                    twilio_account_sid="AC123",
+                    twilio_auth_token="tok",
+                    twilio_validate_signature=False,
+                )
+            )
+        ):
+            pass
+
+    validated_app = create_app(
+        Settings(
+            app_env="staging",
+            database_url="sqlite:///:memory:",
+            operator_api_key="op-key",
+            twilio_account_sid="AC123",
+            twilio_auth_token="tok",
+            twilio_validate_signature=True,
+        )
+    )
+    with TestClient(validated_app) as client:
+        assert client.get("/health/live").status_code == 200
+
+    sim_app = create_app(
+        Settings(
+            app_env="staging",
+            database_url="sqlite:///:memory:",
+            operator_api_key="op-key",
+            twilio_account_sid="",
+            twilio_auth_token="",
+            twilio_validate_signature=False,
+        )
+    )
+    with TestClient(sim_app) as client:
+        with client.websocket_connect("/ws/conversation-relay"):
+            assert sim_app.state.drain.active_count == 1
+        assert sim_app.state.drain.active_count == 0
+
+
+def test_drain_during_setup_preserves_restored_state_and_ended_at() -> None:
+    import threading
+    from unittest.mock import patch
+
+    cfg = Settings(database_url="sqlite:///:memory:", llm_provider="mock")
+    app = create_app(cfg)
+    call_sid = "CA_RECONN_DRAIN"
+
+    with TestClient(app) as client:
+        assert client.portal is not None
+        entered_load = threading.Event()
+        release_load = threading.Event()
+        orig_get_customer = app.state.durable.get_customer_by_phone
+
+        async def _slow_get_customer(phone: str) -> dict[str, Any] | None:
+            entered_load.set()
+            await asyncio.to_thread(release_load.wait, 5.0)
+            return await orig_get_customer(phone)
+
+        client.portal.call(
+            app.state.hot_state.save_session,
+            call_sid,
+            {
+                "call_sid": call_sid,
+                "stage": "VERIFIED",
+                "status": "LIVE",
+                "identity_verified": True,
+                "dtmf_buffer_len": 0,
+                "guardrail": {
+                    "stage": "VERIFIED",
+                    "disclosure_spoken": True,
+                    "disclosure_acknowledged": False,
+                    "identity_verified": True,
+                    "verification_method": "dtmf_pin",
+                    "failed_verification_attempts": 0,
+                    "max_verification_attempts": 3,
+                    "risk_score": 20,
+                    "handoff_reason": None,
+                    "handoff_reason_code": None,
+                    "pii_redaction_count": 0,
+                    "active_locks": ["pci_no_pan_over_voice"],
+                },
+                "executed_actions": ["freeze_card succeeded"],
+            },
+            120,
+        )
+
+        drain_done = threading.Event()
+        drain_result: list[int] = []
+
+        def _trigger_drain() -> None:
+            assert client.portal is not None
+            count = client.portal.call(app.state.drain.wait_or_handoff, 0.01)
+            drain_result.append(count)
+            drain_done.set()
+
+        with patch.object(app.state.durable, "get_customer_by_phone", _slow_get_customer):
+            with client.websocket_connect("/ws/conversation-relay") as ws:
+                ws.send_json(
+                    {
+                        "type": "setup",
+                        "sessionId": "SES_RD",
+                        "callSid": call_sid,
+                        "from": "+15550100100",
+                        "to": "+18005550199",
+                    }
+                )
+                assert entered_load.wait(timeout=2.0)
+                drain_thread = threading.Thread(target=_trigger_drain)
+                drain_thread.start()
+                threading.Event().wait(0.05)
+                assert not drain_done.is_set()
+
+                release_load.set()
+                drain_thread.join(timeout=3.0)
+                assert drain_done.is_set()
+
+                end_frame: dict[str, Any] | None = None
+                for _ in range(5):
+                    frame = ws.receive_json()
+                    if frame.get("type") == "end":
+                        end_frame = frame
+                        break
+                assert end_frame is not None
+                packet = json.loads(end_frame["handoffData"])
+                assert packet["verification_status"] == "VERIFIED"
+                assert packet["customer_name"] == "Maya Lin"
+                assert packet["executed_actions"] == ["freeze_card succeeded"]
+
+        detail = client.portal.call(app.state.durable.get_call_detail, call_sid)
+        assert detail is not None
+        assert detail["status"] == "HANDOFF"
+        assert detail["ended_at"] is not None
+        assert client.portal.call(app.state.hot_state.get_session, call_sid) is None
+
+
+async def test_drain_closes_pre_setup_pending_socket_without_handoff() -> None:
+    app = create_app(Settings(database_url="sqlite:///:memory:"))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/conversation-relay") as ws:
+            assert app.state.drain.active_count == 1
+            await app.state.drain.wait_or_handoff(timeout_seconds=0.01)
+            msg = ws.receive()
+            assert msg["type"] == "websocket.close"
+            assert msg["code"] == 1001
+        assert app.state.drain.active_count == 0
+        handoffs = client.get("/api/handoffs").json()["handoffs"]
+        assert handoffs == []
+
+
+async def test_ops_bus_cleanup_survives_publisher_cancel_and_signals_eviction() -> None:
+    from voice_agent.ops.bus import OpsEventBus
+
+    close_started = asyncio.Event()
+    close_finished = asyncio.Event()
+
+    class _SlowCloseWS:
+        def __init__(self) -> None:
+            self.closed_codes: list[int] = []
+
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, data: Any) -> None:
+            raise RuntimeError("send failed")
+
+        async def close(self, code: int = 1000) -> None:
+            close_started.set()
+            await asyncio.sleep(0.05)
+            self.closed_codes.append(code)
+            close_finished.set()
+
+    ws = _SlowCloseWS()
+    bus = OpsEventBus(send_timeout_seconds=0.5)
+    evicted = await bus.connect(ws)
+    pub_task = asyncio.create_task(bus.publish("call_updated", {"call_sid": "CA_X"}))
+    await close_started.wait()
+    pub_task.cancel()
+    try:
+        await pub_task
+    except asyncio.CancelledError:
+        pass
+    assert evicted.is_set()
+    await asyncio.wait_for(close_finished.wait(), timeout=1.0)
+    assert ws.closed_codes == [1011]
+    assert bus.subscriber_count == 0
+    await bus.close()
+
+    class _HangingCloseWS:
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, data: Any) -> None:
+            raise RuntimeError("send failed")
+
+        async def close(self, code: int = 1000) -> None:
+            await asyncio.sleep(5)
+
+    hanging = _HangingCloseWS()
+    bus2 = OpsEventBus(send_timeout_seconds=0.05)
+    evicted2 = await bus2.connect(hanging)
+    await bus2.publish("call_updated", {"call_sid": "CA_Y"})
+    assert evicted2.is_set()
+    assert bus2.subscriber_count == 0
+    await bus2.close()
+
+
+def test_draining_twiml_registers_claimable_handoff_room() -> None:
+    app = create_app(Settings(database_url="sqlite:///:memory:"))
+    with TestClient(app) as client:
+        client.post("/api/admin/drain", json={"draining": True})
+        resp = client.post(
+            "/twiml",
+            data={"CallSid": "CA_DRAIN_DESK", "From": "+15550100100"},
+        )
+        assert resp.status_code == 200
+        assert "aegis-handoff-CA_DRAIN_DESK" in resp.text
+
+        handoffs = client.get("/api/handoffs").json()["handoffs"]
+        matching = [h for h in handoffs if h["handoff_id"] == "CA_DRAIN_DESK"]
+        assert len(matching) == 1
+        assert matching[0]["status"] == "QUEUED"
+        assert matching[0]["packet"]["caller_masked"] == "***-***-0100"
+
+        claimed = client.post(
+            "/api/handoffs/CA_DRAIN_DESK/claim",
+            json={"supervisor_name": "Jordan"},
+        )
+        assert claimed.status_code == 200
+        assert claimed.json()["conference_room"] == "aegis-handoff-CA_DRAIN_DESK"
+
+        replay = client.post(
+            "/twiml",
+            data={"CallSid": "CA_DRAIN_DESK", "From": "+15550100100"},
+        )
+        assert replay.status_code == 200
+        after_replay = [
+            h
+            for h in client.get("/api/handoffs").json()["handoffs"]
+            if h["handoff_id"] == "CA_DRAIN_DESK"
+        ]
+        assert len(after_replay) == 1
+        assert after_replay[0]["status"] == "CLAIMED"
+        assert after_replay[0]["claimed_by"] == "Jordan"
+
+        for bad_sid in ("bad sid with spaces", "../traversal", "A" * 55):
+            bad_resp = client.post(
+                "/twiml",
+                data={"CallSid": bad_sid, "From": "+15550100100"},
+            )
+            assert bad_resp.status_code == 200
+            assert "aegis-handoff-drain-" in bad_resp.text
+            assert bad_sid not in bad_resp.text
+        all_handoffs = client.get("/api/handoffs").json()["handoffs"]
+        drain_rows = [h for h in all_handoffs if h["handoff_id"].startswith("drain-")]
+        assert len(drain_rows) == 3
+        for row in drain_rows:
+            claim_bad = client.post(
+                f"/api/handoffs/{row['handoff_id']}/claim",
+                json={"supervisor_name": "Pat"},
+            )
+            assert claim_bad.status_code == 200
+            assert claim_bad.json()["conference_room"] == f"aegis-handoff-{row['handoff_id']}"

@@ -94,11 +94,24 @@ Set credentials in `backend/.env`:
 Point your Twilio Voice number webhook to `POST https://<your-domain>/twiml` and its fallback URL ("A call comes in" fails) to the Terraform output `failover_lambda_url` (or an API Gateway/signature-validating wrapper in front of `aws_lambda_function.twiml_failover`).
 
 ### Warm Handoff Specialist Conference Join
-When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`, placing the caller into an isolated `<Conference>` named `aegis-handoff-{handoff_id}` (and draining calls into unique `aegis-handoff-{CallSid}` or UUID rooms). Supervisors claiming a queued handoff via `POST /api/handoffs/{handoff_id}/claim` receive `conference_room` and `dial_status` so Twilio Flex/TaskRouter or an outbound specialist bridge can dial into that exact room; claiming twice returns HTTP `409 Conflict`.
+1. When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`, placing the caller into an isolated `<Conference>` named `aegis-handoff-{handoff_id}`. Calls routed by `POST /twiml` while the runtime is draining also register a `QUEUED` handoff row (`handoff_id = CallSid`) in the Handoff Desk with room `aegis-handoff-{CallSid}` when the durable store is reachable.
+2. In the **Handoff Desk** tab, click **Claim Handoff** (calls `POST /api/handoffs/{handoff_id}/claim`; duplicate claims return HTTP `409 Conflict`).
+3. Read the displayed **Conference Room** (`aegis-handoff-{handoff_id}`) and `dial_status` on the claimed card (`GET /api/handoffs` also returns both fields for claimed items).
+4. During a total database outage or Lambda failover (`failover_lambda_url`), no handoff row can be created in the Desk; locate the caller's `CallSid` in the Twilio Console / Call Logs and join `aegis-handoff-{CallSid}` directly.
+5. Join the specialist into that exact room using Twilio Flex/TaskRouter or the Twilio REST API:
+
+```bash
+curl -X POST "https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Calls.json" \
+  -u "${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}" \
+  --data-urlencode "To=${TWILIO_SPECIALIST_PHONE}" \
+  --data-urlencode "From=${TWILIO_PHONE_NUMBER}" \
+  --data-urlencode "Twiml=<Response><Dial><Conference>aegis-handoff-HO-XXXXXXXX</Conference></Dial></Response>"
+```
 
 ### Production Environment Variables
 - `APP_ENV=production` **requires** `OPERATOR_API_KEY` (server refuses to start without it; `/api/*` enforces constant-time `X-API-Key`, `/ws/ops` checks `?api_key=` or single-use 30s `?ticket=` issued via `POST /api/ops/ws-ticket`). Demo customer seeds run only when `APP_ENV=local`.
-- The Next.js console proxies `/api/*` through `/api/ops/[...path]` using server-only `BACKEND_INTERNAL_URL` and `OPERATOR_API_KEY` (never expose the key via `NEXT_PUBLIC_*`).
+- Outside `APP_ENV=local`, configuring `TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN` **requires** `TWILIO_VALIDATE_SIGNATURE=true` (server refuses to start otherwise). Zero-credential simulation mode stays available without Twilio keys.
+- The Next.js console proxies `/api/*` through `/api/ops/[...path]` using server-only `BACKEND_INTERNAL_URL` and `OPERATOR_API_KEY` (never expose the key via `NEXT_PUBLIC_*`). When `NODE_ENV=production` and `APP_ENV!=local`, the proxy fails closed (`503`) if neither `OPERATOR_API_KEY` nor `OPS_PROXY_TRUST_UPSTREAM_AUTH=true` is configured. When `OPERATOR_API_KEY` is set, callers must authenticate with either `Authorization: Bearer <CONSOLE_AUTH_TOKEN|OPERATOR_API_KEY>` or the `HttpOnly; SameSite=Lax` `aegis_ops_session` timed/nonced HMAC cookie issued by the browser Operator Sign-In form (`POST /api/ops-auth`; in default Docker Compose the token is `CONSOLE_AUTH_TOKEN` when set, otherwise `OPERATOR_API_KEY`, defaulting to `local-compose-change-me`). Setting `OPS_PROXY_TRUST_UPSTREAM_AUTH=true` delegates authentication only to an upstream SSO gateway (optionally enforcing non-empty `OPS_UPSTREAM_AUTH_HEADER`). Separately, every `POST` request to `/api/ops/[...path]` and `/api/ops-auth` (and `DELETE /api/ops-auth`) always requires a matching same-origin scheme + host `Origin` header, including requests authenticated by an upstream gateway. Configure `PUBLIC_APP_ORIGIN` when terminating TLS externally, and set `OPS_TRUST_PROXY_HEADERS=true` only behind a trusted reverse proxy appending `X-Forwarded-Proto`.
 - Full TAC SDK mode requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_API_KEY`, and `TWILIO_API_SECRET` (otherwise the server operates cleanly in `twiml_only` mode).
 
 ### Terraform Secrets Bootstrap

@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { CallRoster } from "@/components/CallRoster";
 import { CallSimulator } from "@/components/CallSimulator";
 import { ContextInspector } from "@/components/ContextInspector";
 import { EvalLab } from "@/components/EvalLab";
@@ -8,6 +9,7 @@ import { HandoffDesk } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
 import { TopBar } from "@/components/TopBar";
 import { TranscriptStream } from "@/components/TranscriptStream";
+import CommandCenterPage from "@/app/page";
 import type { CallDetail, EvalRunReport, EvalScenarioMeta, HandoffRecord } from "@/lib/types";
 
 const MOCK_CALL: CallDetail = {
@@ -208,7 +210,7 @@ describe("Aegis Voice Command Center components", () => {
       />,
     );
     expect(screen.getByText("100%")).toBeInTheDocument();
-    expect(screen.getByText("PASS")).toBeInTheDocument();
+    expect(within(screen.getByRole("table")).getByText("PASS")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /run full eval suite/i }));
     expect(onRun).toHaveBeenCalledTimes(1);
   });
@@ -320,5 +322,413 @@ describe("Aegis Voice Command Center components", () => {
   it("disables Interrupt button in CallSimulator when not streaming", () => {
     render(<CallSimulator onCallStarted={vi.fn()} />);
     expect(screen.getByRole("button", { name: /interrupt \/ barge-in/i })).toBeDisabled();
+  });
+
+  it("displays conference_room and dial_status for claimed handoffs in HandoffDesk", () => {
+    render(
+      <HandoffDesk
+        handoffs={[
+          {
+            ...MOCK_HANDOFF,
+            status: "CLAIMED",
+            claimed_by: "Jordan Hayes",
+            conference_room: "aegis-handoff-HO-TEST1234",
+            dial_status: "manual_join_required",
+          },
+        ]}
+        busyId={null}
+        onClaim={vi.fn()}
+        onResolve={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(/Conference Room: aegis-handoff-HO-TEST1234 · manual_join_required/),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps Interrupt disabled while waiting for first token and enables once token arrives", async () => {
+    const sockets: Array<{
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor() {
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      render(<CallSimulator onCallStarted={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: /start call/i }));
+      await screen.findByText(/CA_SIM_/);
+      const interruptBtn = screen.getByRole("button", { name: /interrupt \/ barge-in/i });
+      const input = screen.getByLabelText(/caller utterance/i);
+      fireEvent.change(input, { target: { value: "Hello" } });
+      fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+      expect(interruptBtn).toBeDisabled();
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({ type: "text", token: "Sure, ", last: false }),
+        });
+      });
+      await vi.waitFor(() => expect(interruptBtn).toBeEnabled());
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({ type: "text", token: "done.", last: true }),
+        });
+      });
+      await vi.waitFor(() => expect(interruptBtn).toBeDisabled());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("exposes aria-pressed on Drain node and renders mobile bottom navigation", () => {
+    const onTabChange = vi.fn();
+    render(
+      <TopBar
+        activeTab="ops"
+        onTabChange={onTabChange}
+        status={{
+          service: "aegis-voice",
+          region: "us1",
+          tac_sdk_version: "2.8.0",
+          tac_mode: "simulator",
+          twilio_configured: false,
+          stt_provider: "deepgram",
+          stt_fallback_provider: "google",
+          tts_provider: "elevenlabs",
+          tts_voice: "Jessica-flash_v2_5",
+          llm_provider: "mock",
+          hot_state_backend: "in_memory",
+          durable_backend: "sqlite",
+          active_calls: 1,
+          total_calls: 2,
+          queued_handoffs: 2,
+          draining: true,
+          p50_ttft_ms: 12,
+          p95_ttft_ms: 40,
+          ttft_budget_ms: 500,
+          ttft_warn_ms: 700,
+          tool_filler_delay_ms: 450,
+          tool_timeout_ms: 1800,
+        }}
+        opsConnected={true}
+        queuedHandoffs={2}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        drainBusy={false}
+        onToggleDrain={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /draining/i })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const mobileNav = screen.getByRole("navigation", { name: "Mobile sections" });
+    fireEvent.click(within(mobileNav).getByRole("button", { name: /handoffs/i }));
+    expect(onTabChange).toHaveBeenCalledWith("handoffs");
+  });
+
+  it("sets aria-pressed on CallRoster filters and aria-current on selected call", () => {
+    render(
+      <CallRoster
+        calls={[MOCK_CALL]}
+        selectedCallSid="CA_UI_1"
+        statusFilter="LIVE"
+        loading={false}
+        onFilterChange={vi.fn()}
+        onSelectCall={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenSimulator={vi.fn()}
+      />,
+    );
+    const filterGroup = screen.getByRole("group", { name: "Filter calls by status" });
+    expect(within(filterGroup).getByRole("button", { name: "Live" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(within(filterGroup).getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: /Maya Lin/i })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  });
+
+  it("supports W3C APG keyboard navigation and tabpanel linkage in ContextInspector", () => {
+    render(<ContextInspector call={MOCK_CALL} />);
+    const memoryTab = screen.getByRole("tab", { name: /memory/i });
+    const auditTab = screen.getByRole("tab", { name: /audit log/i });
+    const wireTab = screen.getByRole("tab", { name: /wire frames/i });
+
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", memoryTab.id);
+
+    fireEvent.keyDown(memoryTab, { key: "ArrowRight" });
+    expect(auditTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", auditTab.id);
+
+    fireEvent.keyDown(auditTab, { key: "End" });
+    expect(wireTab).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(wireTab, { key: "Home" });
+    expect(memoryTab).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(memoryTab, { key: "ArrowLeft" });
+    expect(wireTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("exposes aria-current step and screen-reader status labels in GuardrailStepper", () => {
+    render(
+      <GuardrailStepper call={MOCK_CALL} forcingHandoff={false} onForceHandoff={vi.fn()} />,
+    );
+    const authorizedItem = screen.getByText("Authorized").closest("li");
+    const disclosureItem = screen.getByText("Disclosure").closest("li");
+    const terminalItem = screen.getByText("Handoff / Closed").closest("li");
+    expect(authorizedItem).toHaveAttribute("aria-current", "step");
+    expect(authorizedItem).toHaveTextContent("current");
+    expect(disclosureItem).toHaveTextContent("completed");
+    expect(terminalItem).toHaveTextContent("pending");
+  });
+
+  it("exposes aria-expanded and renders mobile card list in EvalLab", () => {
+    render(
+      <EvalLab
+        scenarios={[MOCK_SCENARIO]}
+        runs={[MOCK_RUN]}
+        running={false}
+        onRunSuite={vi.fn()}
+      />,
+    );
+    const mobileList = screen.getByLabelText("Evaluation scenarios mobile list");
+    const mobileBtn = within(mobileList).getByRole("button", {
+      name: /verified card freeze happy path/i,
+    });
+    expect(mobileBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(mobileBtn);
+    expect(mobileBtn).toHaveAttribute("aria-expanded", "true");
+    expect(within(mobileList).getByText("card_frozen")).toBeInTheDocument();
+  });
+
+  it("copies conference room name from HandoffDesk", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <HandoffDesk
+        handoffs={[
+          {
+            ...MOCK_HANDOFF,
+            status: "CLAIMED",
+            claimed_by: "Jordan Hayes",
+            conference_room: "aegis-handoff-HO-TEST1234",
+            dial_status: "manual_join_required",
+          },
+        ]}
+        busyId={null}
+        onClaim={vi.fn()}
+        onResolve={vi.fn()}
+      />,
+    );
+    const copyBtn = screen.getByRole("button", {
+      name: /copy conference room aegis-handoff-HO-TEST1234/i,
+    });
+    await act(async () => {
+      fireEvent.click(copyBtn);
+    });
+    expect(writeText).toHaveBeenCalledWith("aegis-handoff-HO-TEST1234");
+    expect(await screen.findByText("Copied")).toBeInTheDocument();
+  });
+
+  it("gates console behind Operator Sign-In when auth is required and loads after sign-in", async () => {
+    let authed = false;
+    const sockets: Array<{
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    class MockWS {
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      close = vi.fn();
+      constructor() {
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWS);
+    let evalCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/ops-auth" && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({ authenticated: authed, auth_required: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops-auth" && init?.method === "POST") {
+        authed = true;
+        return new Response(
+          JSON.stringify({ authenticated: true, auth_required: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops-auth" && init?.method === "DELETE") {
+        authed = false;
+        return new Response(
+          JSON.stringify({ authenticated: false, auth_required: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops/system/status") {
+        return new Response(
+          JSON.stringify({
+            service: "aegis-voice",
+            region: "us1",
+            tac_sdk_version: "2.8.0",
+            tac_mode: "simulator",
+            twilio_configured: false,
+            stt_provider: "deepgram",
+            stt_fallback_provider: "google",
+            tts_provider: "elevenlabs",
+            tts_voice: "Jessica-flash_v2_5",
+            llm_provider: "mock",
+            hot_state_backend: "in_memory",
+            durable_backend: "sqlite",
+            active_calls: 0,
+            total_calls: 1,
+            queued_handoffs: 0,
+            draining: false,
+            p50_ttft_ms: 12,
+            p95_ttft_ms: 40,
+            ttft_budget_ms: 500,
+            ttft_warn_ms: 700,
+            tool_filler_delay_ms: 450,
+            tool_timeout_ms: 1800,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/api/ops/calls?")) {
+        return new Response(JSON.stringify({ calls: [] }), { status: 200 });
+      }
+      if (url === "/api/ops/calls") {
+        return new Response(JSON.stringify({ calls: [MOCK_CALL] }), { status: 200 });
+      }
+      if (url === "/api/ops/calls/CA_UI_1") {
+        return new Response(JSON.stringify(MOCK_CALL), { status: 200 });
+      }
+      if (url === "/api/ops/handoffs") {
+        return new Response(JSON.stringify({ handoffs: [] }), { status: 200 });
+      }
+      if (url === "/api/ops/evals/scenarios") {
+        return new Response(JSON.stringify({ scenarios: [MOCK_SCENARIO] }), { status: 200 });
+      }
+      if (url === "/api/ops/evals/runs") {
+        return new Response(JSON.stringify({ runs: [MOCK_RUN] }), { status: 200 });
+      }
+      if (url === "/api/ops/evals/run") {
+        evalCount += 1;
+        return new Response(
+          JSON.stringify({ ...MOCK_RUN, run_id: `EVAL-R${evalCount}`, passed: 6, total: 6 }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops/ops/ws-ticket") {
+        return new Response(JSON.stringify({ ticket: "tok-1", expires_in: 30 }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await act(async () => {
+        render(<CommandCenterPage />);
+      });
+      expect(await screen.findByRole("heading", { name: "Operator Sign-In" })).toBeInTheDocument();
+      expect(fetchMock.mock.calls.some(([u]) => String(u).startsWith("/api/ops/"))).toBe(false);
+
+      fireEvent.change(screen.getByLabelText("Operator token"), {
+        target: { value: "local-compose-change-me" },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      });
+
+      expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
+      await vi.waitFor(() =>
+        expect(fetchMock.mock.calls.some(([u]) => String(u) === "/api/ops/handoffs")).toBe(true),
+      );
+      await vi.waitFor(() => expect(sockets.length).toBe(1));
+
+      const handoffCallsBeforeReconnect = fetchMock.mock.calls.filter(
+        ([u]) => String(u) === "/api/ops/handoffs",
+      ).length;
+      await act(async () => {
+        sockets[0].onclose?.();
+      });
+      expect(
+        await screen.findByText("Telemetry feed disconnected; reconnecting."),
+      ).toBeInTheDocument();
+      await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 2500 });
+      await vi.waitFor(() =>
+        expect(
+          fetchMock.mock.calls.filter(([u]) => String(u) === "/api/ops/handoffs").length,
+        ).toBeGreaterThan(handoffCallsBeforeReconnect),
+      );
+      expect(
+        await screen.findByText("Live telemetry feed connected and synchronized."),
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /eval lab/i }));
+      const runBtn = await screen.findByRole("button", { name: /run full eval suite/i });
+      await act(async () => {
+        fireEvent.click(runBtn);
+      });
+      expect(
+        await screen.findByText("Evaluation run EVAL-R1 finished: 6 of 6 passed."),
+      ).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(runBtn);
+      });
+      expect(
+        await screen.findByText("Evaluation run EVAL-R2 finished: 6 of 6 passed."),
+      ).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      });
+      expect(await screen.findByRole("heading", { name: "Operator Sign-In" })).toBeInTheDocument();
+      expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

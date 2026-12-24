@@ -1,10 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  getOperatorKey,
+  isAuthMisconfigured,
+  isCallerAuthorized,
+  isSameOriginPost,
+} from "@/lib/ops-auth";
 
-const BACKEND_BASE = (
-  process.env.BACKEND_INTERNAL_URL?.trim() ||
-  process.env.NEXT_PUBLIC_API_URL?.trim() ||
-  "http://127.0.0.1:8000"
-).replace(/\/$/, "");
+function getBackendBase(): string {
+  return (
+    process.env.BACKEND_INTERNAL_URL?.trim() ||
+    process.env.NEXT_PUBLIC_API_URL?.trim() ||
+    "http://127.0.0.1:8000"
+  ).replace(/\/$/, "");
+}
 
 const ALLOWED_GET_ROUTES = [
   /^system\/status$/,
@@ -28,24 +36,28 @@ function isAllowedRoute(method: string, joinedPath: string): boolean {
   return patterns.some((re) => re.test(joinedPath));
 }
 
-function isSameOriginPost(request: NextRequest): boolean {
-  const origin = request.headers.get("origin");
-  if (!origin) return true;
-  try {
-    const originHost = new URL(origin).host;
-    const expectedHost = request.headers.get("host") || request.nextUrl.host;
-    return originHost === expectedHost;
-  } catch {
-    return false;
-  }
-}
-
 async function proxyRequest(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
 ): Promise<NextResponse> {
+  if (isAuthMisconfigured()) {
+    return NextResponse.json(
+      { detail: "Operator authentication is not configured." },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  if (!isCallerAuthorized(request)) {
+    return NextResponse.json(
+      { detail: "Operator authentication required." },
+      { status: 401, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
   const { path } = await context.params;
-  if (!path.length || path.some((segment) => !/^[A-Za-z0-9._-]+$/.test(segment) || segment === "." || segment === "..")) {
+  if (
+    !path.length ||
+    path.some((segment) => !/^[A-Za-z0-9._-]+$/.test(segment) || segment === "." || segment === "..")
+  ) {
     return NextResponse.json({ detail: "Invalid API path." }, { status: 400 });
   }
 
@@ -59,22 +71,20 @@ async function proxyRequest(
   }
 
   const encodedPath = path.map((segment) => encodeURIComponent(segment)).join("/");
-  const targetUrl = `${BACKEND_BASE}/api/${encodedPath}${request.nextUrl.search}`;
+  const targetUrl = `${getBackendBase()}/api/${encodedPath}${request.nextUrl.search}`;
 
   const headers = new Headers();
   const contentType = request.headers.get("content-type");
   if (contentType) {
     headers.set("Content-Type", contentType);
   }
-  const operatorKey = process.env.OPERATOR_API_KEY;
+  const operatorKey = getOperatorKey();
   if (operatorKey) {
     headers.set("X-API-Key", operatorKey);
   }
 
   const body =
-    request.method === "GET" || request.method === "HEAD"
-      ? undefined
-      : await request.text();
+    request.method === "GET" || request.method === "HEAD" ? undefined : await request.text();
 
   try {
     const upstream = await fetch(targetUrl, {
@@ -93,7 +103,7 @@ async function proxyRequest(
     const text = await upstream.text();
     const responseHeaders = new Headers({
       "Cache-Control": "no-store",
-      "Content-Type": "application/json",
+      "Content-Type": upstream.headers.get("content-type") || "application/json",
     });
     return new NextResponse(text, {
       status: upstream.status,

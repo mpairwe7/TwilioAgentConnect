@@ -61,6 +61,7 @@ class HandoffManager:
         recent_turns: list[dict[str, str]],
         urgency: str = "HIGH",
         handoff_id: str | None = None,
+        preserve_existing: bool = False,
     ) -> HandoffPacket:
         resolved_handoff_id = handoff_id or f"HO-{uuid.uuid4().hex[:8].upper()}"
         safe_memory = (
@@ -104,7 +105,12 @@ class HandoffManager:
             "packet": packet.model_dump(),
             "created_at": packet.created_at,
         }
-        await self._durable.save_handoff(record)
+        if preserve_existing:
+            inserted = await self._durable.save_handoff_if_absent(record)
+            if not inserted:
+                return packet
+        else:
+            await self._durable.save_handoff(record)
         await self._durable.append_audit_event(
             call_sid=call_sid,
             event_type="HANDOFF_INITIATED",

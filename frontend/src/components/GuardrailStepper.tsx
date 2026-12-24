@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Lock, PhoneForwarded, ShieldAlert } from "lucide-react";
+import { AlertTriangle, CheckCircle2, CircleDot, Lock, PhoneForwarded, ShieldAlert } from "lucide-react";
 import type { CallDetail } from "@/lib/types";
 
 interface GuardrailStepperProps {
@@ -37,7 +37,7 @@ export function GuardrailStepper({
 
   return (
     <section
-      className="border-b px-4 py-3"
+      className="@container border-b px-4 py-3"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-rule)",
@@ -110,8 +110,7 @@ export function GuardrailStepper({
               type="button"
               disabled={forcingHandoff}
               onClick={() => onForceHandoff(call.call_sid)}
-              className="ops-transition inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
-              style={{ backgroundColor: "var(--accent)" }}
+              className="ops-transition ops-touch-target ops-btn-primary inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
             >
               <PhoneForwarded className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
               <span>{forcingHandoff ? "Transferring…" : "Force Handoff"}</span>
@@ -120,13 +119,14 @@ export function GuardrailStepper({
         </div>
       </div>
 
-      <ol className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label="Guardrail stages">
+      <ol className="mt-3 grid grid-cols-2 gap-2 @2xl:grid-cols-4" aria-label="Guardrail stages">
         {STAGES.map((step, idx) => {
           const completed =
             (idx === 0 && guardrail.disclosure_spoken && activeIdx > 0) ||
             (idx === 1 && guardrail.identity_verified) ||
             (idx === 2 && guardrail.identity_verified && activeIdx === 3);
           const current = idx === activeIdx;
+          const stateLabel = current ? "current" : completed ? "completed" : "pending";
           const borderColor = current
             ? "var(--accent)"
             : completed
@@ -146,6 +146,7 @@ export function GuardrailStepper({
           return (
             <li
               key={step.id}
+              aria-current={current ? "step" : undefined}
               className="flex items-center gap-2 rounded-[6px] border px-2.5 py-1.5 text-[12px] font-medium"
               style={{
                 backgroundColor: bgColor,
@@ -155,10 +156,13 @@ export function GuardrailStepper({
             >
               {completed ? (
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.7} aria-hidden="true" />
+              ) : current ? (
+                <CircleDot className="h-3.5 w-3.5 shrink-0" strokeWidth={1.7} aria-hidden="true" />
               ) : (
                 <Lock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
               )}
               <span className="truncate">{step.label}</span>
+              <span className="sr-only"> — {stateLabel}</span>
             </li>
           );
         })}

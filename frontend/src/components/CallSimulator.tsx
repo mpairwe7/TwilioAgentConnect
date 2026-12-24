@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { PhoneCall, PhoneOff, Scissors, Send } from "lucide-react";
 import { useRelaySimulator } from "@/lib/api";
 
@@ -51,12 +51,13 @@ const QUICK_PROMPTS = [
 
 const KEYPAD = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
 
-export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
+export const CallSimulator = memo(function CallSimulator({ onCallStarted }: CallSimulatorProps) {
   const sim = useRelaySimulator(onCallStarted);
   const [selectedPresetId, setSelectedPresetId] = useState(PRESETS[0].id);
   const [utterance, setUtterance] = useState("");
 
   const activePreset = PRESETS.find((p) => p.id === selectedPresetId) ?? PRESETS[0];
+  const reversedFrames = useMemo(() => sim.frames.slice().reverse(), [sim.frames]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,8 +67,9 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
   };
 
   return (
-    <div className="grid min-h-[calc(100vh-52px)] grid-cols-1 xl:grid-cols-[340px_1fr_360px]">
+    <div className="grid min-h-[calc(100dvh-52px)] grid-cols-1 xl:grid-cols-[340px_1fr_360px]">
       <section
+        aria-label="Simulator controls"
         className="space-y-5 border-b p-4 xl:border-r xl:border-b-0"
         style={{
           backgroundColor: "var(--bg-rail)",
@@ -92,8 +94,9 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
               <button
                 key={preset.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setSelectedPresetId(preset.id)}
-                className="ops-transition flex w-full flex-col gap-0.5 rounded-[6px] border px-3 py-2 text-left"
+                className="ops-transition ops-touch-target ops-row-btn flex w-full flex-col gap-0.5 rounded-[6px] border px-3 py-2 text-left"
                 style={{
                   backgroundColor: active ? "var(--accent-tint)" : "var(--bg-surface)",
                   borderColor: active ? "var(--accent)" : "var(--border-rule)",
@@ -117,8 +120,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
                 customParameters: activePreset.customParameters,
               })
             }
-            className="ops-transition inline-flex flex-1 items-center justify-center gap-1.5 rounded-[6px] px-3 py-2 text-[13px] font-medium text-white"
-            style={{ backgroundColor: "var(--accent)" }}
+            className="ops-transition ops-touch-target ops-btn-primary inline-flex flex-1 items-center justify-center gap-1.5 rounded-[6px] px-3 py-2 text-[13px] font-medium"
           >
             <PhoneCall className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
             {sim.connected ? "Restart Call" : "Start Call"}
@@ -127,12 +129,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
             type="button"
             disabled={!sim.connected}
             onClick={sim.disconnect}
-            className="ops-transition inline-flex items-center justify-center gap-1.5 rounded-[6px] border px-3 py-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-rule)",
-              color: "var(--text-primary)",
-            }}
+            className="ops-transition ops-touch-target ops-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-[6px] px-3 py-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
           >
             <PhoneOff className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
             End
@@ -156,11 +153,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
                 disabled={!sim.connected}
                 onClick={() => sim.sendDtmf(digit)}
                 aria-label={`DTMF ${digit}`}
-                className="font-mono-tech ops-transition h-10 rounded-[6px] border text-[14px] font-semibold disabled:cursor-not-allowed disabled:opacity-40"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  borderColor: "var(--border-rule)",
-                }}
+                className="font-mono-tech ops-transition ops-btn-secondary h-11 rounded-[6px] text-[14px] font-semibold disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {digit}
               </button>
@@ -169,7 +162,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
         </div>
       </section>
 
-      <main className="flex flex-col">
+      <section aria-label="Simulated conversation" className="flex flex-col">
         <div
           className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
           style={{
@@ -189,13 +182,13 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
           </div>
           <button
             type="button"
-            disabled={!sim.connected || !sim.streaming}
+            disabled={!sim.connected || !sim.canInterrupt}
             onClick={() => sim.sendInterrupt()}
-            className="ops-transition inline-flex items-center gap-1.5 rounded-[6px] border px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
+            className="ops-transition ops-touch-target inline-flex items-center gap-1.5 rounded-[6px] border px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
             style={{
-              backgroundColor: sim.streaming ? "var(--warn-tint)" : "var(--bg-rail)",
-              borderColor: sim.streaming ? "var(--warn-border)" : "var(--border-rule)",
-              color: sim.streaming ? "var(--warn)" : "var(--text-secondary)",
+              backgroundColor: sim.canInterrupt ? "var(--warn-tint)" : "var(--bg-rail)",
+              borderColor: sim.canInterrupt ? "var(--warn-border)" : "var(--border-rule)",
+              color: sim.canInterrupt ? "var(--warn)" : "var(--text-secondary)",
             }}
           >
             <Scissors className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
@@ -279,7 +272,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
                 type="button"
                 disabled={!sim.connected}
                 onClick={() => sim.sendPrompt(prompt)}
-                className="ops-transition rounded-[5px] border px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-40"
+                className="ops-transition ops-chip-btn rounded-[5px] border px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-40"
                 style={{
                   backgroundColor: "var(--bg-rail)",
                   borderColor: "var(--border-rule)",
@@ -306,7 +299,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
                   ? "Type a caller utterance and press Enter…"
                   : "Start a call to send utterances"
               }
-              className="h-9 flex-1 rounded-[6px] border px-3 text-[13px] disabled:opacity-50"
+              className="ops-touch-target h-9 flex-1 rounded-[6px] border px-3 text-[13px] disabled:opacity-50"
               style={{
                 backgroundColor: "var(--bg-canvas)",
                 borderColor: "var(--border-rule)",
@@ -316,18 +309,18 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
             <button
               type="submit"
               disabled={!sim.connected || !utterance.trim()}
-              className="ops-transition inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ backgroundColor: "var(--accent)" }}
+              className="ops-transition ops-touch-target ops-btn-primary inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Send className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
               Send
             </button>
           </form>
         </div>
-      </main>
+      </section>
 
       <aside
-        className="flex flex-col border-t xl:h-[calc(100vh-52px)] xl:border-t-0 xl:border-l"
+        aria-label="Live protocol frames"
+        className="flex flex-col border-t xl:h-[calc(100dvh-52px)] xl:border-t-0 xl:border-l"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-rule)",
@@ -351,7 +344,7 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
               JSON frames exchanged with ConversationRelay appear here in real time.
             </p>
           ) : (
-            sim.frames.slice().reverse().map((frame, idx) => (
+            reversedFrames.map((frame, idx) => (
               <div
                 key={`${frame.created_at}-${idx}`}
                 className="rounded-[6px] border p-2"
@@ -382,4 +375,4 @@ export function CallSimulator({ onCallStarted }: CallSimulatorProps) {
       </aside>
     </div>
   );
-}
+});
