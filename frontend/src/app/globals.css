@@ -1,0 +1,112 @@
+@import url("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Public+Sans:wght@400;500;600;700&display=swap");
+@import "tailwindcss";
+
+:root {
+  --font-public-sans: "Public Sans";
+  --font-jetbrains-mono: "JetBrains Mono";
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-rail: #eef1f5;
+  --bg-hover: #e5eaf0;
+  --border-rule: #d8dfe8;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-tint: #eff6ff;
+  --accent-text: #1d4ed8;
+
+  --ok: #047857;
+  --ok-tint: #ecfdf5;
+  --ok-border: #a7f3d0;
+
+  --warn: #b45309;
+  --warn-tint: #fffbeb;
+  --warn-border: #fde68a;
+
+  --danger: #b91c1c;
+  --danger-tint: #fef2f2;
+  --danger-border: #fecaca;
+
+  --ring-focus: #1d4ed8;
+}
+
+:root[data-theme="dark"] {
+  --bg-canvas: #0e1117;
+  --bg-surface: #161b22;
+  --bg-rail: #11161d;
+  --bg-hover: #1e2631;
+  --border-rule: #2a3340;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #7c8ea5;
+
+  --accent: #2563eb;
+  --accent-hover: #3b82f6;
+  --accent-tint: #172554;
+  --accent-text: #93c5fd;
+
+  --ok: #34d399;
+  --ok-tint: #06281e;
+  --ok-border: #065f46;
+
+  --warn: #fbbf24;
+  --warn-tint: #2d1c05;
+  --warn-border: #92400e;
+
+  --danger: #f87171;
+  --danger-tint: #2c0f0f;
+  --danger-border: #991b1b;
+
+  --ring-focus: #60a5fa;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-public-sans), "Public Sans", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background-color: var(--accent-tint);
+  color: var(--accent-text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
+.font-mono-tech {
+  font-family: var(--font-jetbrains-mono), "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+.ops-transition {
+  transition:
+    background-color 150ms ease-out,
+    border-color 150ms ease-out,
+    color 150ms ease-out,
+    opacity 150ms ease-out;
+}

@@ -1,0 +1,407 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  CallDetail,
+  CallSummary,
+  EvalRunReport,
+  EvalScenarioMeta,
+  HandoffRecord,
+  OpsEvent,
+  RelayWireFrame,
+  SystemStatus,
+} from "./types";
+
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8000";
+
+export function toWsUrl(path: string): string {
+  const base = API_BASE.replace(/^http/, "ws");
+  return `${base}${path}`;
+}
+
+async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const proxyPath = `/api/ops${path.replace(/^\/api/, "")}`;
+  const res = await fetch(proxyPath, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => res.statusText);
+    throw new Error(`${res.status}: ${detail || res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getStatus: () => fetchJson<SystemStatus>("/api/system/status"),
+  listCalls: (statusFilter?: string) => {
+    const qs =
+      statusFilter && statusFilter !== "ALL"
+        ? `?status_filter=${encodeURIComponent(statusFilter)}`
+        : "";
+    return fetchJson<{ calls: CallSummary[] }>(`/api/calls${qs}`);
+  },
+  getCallDetail: (callSid: string) =>
+    fetchJson<CallDetail>(`/api/calls/${encodeURIComponent(callSid)}`),
+  forceHandoff: (callSid: string) =>
+    fetchJson<{ call_sid: string; handoff_triggered: boolean }>(
+      `/api/calls/${encodeURIComponent(callSid)}/force-handoff`,
+      { method: "POST" },
+    ),
+  listHandoffs: () => fetchJson<{ handoffs: HandoffRecord[] }>("/api/handoffs"),
+  claimHandoff: (handoffId: string, supervisorName: string) =>
+    fetchJson<HandoffRecord>(`/api/handoffs/${encodeURIComponent(handoffId)}/claim`, {
+      method: "POST",
+      body: JSON.stringify({ supervisor_name: supervisorName }),
+    }),
+  resolveHandoff: (handoffId: string) =>
+    fetchJson<HandoffRecord>(`/api/handoffs/${encodeURIComponent(handoffId)}/resolve`, {
+      method: "POST",
+    }),
+  listEvalScenarios: () =>
+    fetchJson<{ scenarios: EvalScenarioMeta[] }>("/api/evals/scenarios"),
+  listEvalRuns: () => fetchJson<{ runs: EvalRunReport[] }>("/api/evals/runs"),
+  runEvalSuite: () => fetchJson<EvalRunReport>("/api/evals/run", { method: "POST" }),
+  setDrain: (draining: boolean) =>
+    fetchJson<{ draining: boolean; active_calls: number }>("/api/admin/drain", {
+      method: "POST",
+      body: JSON.stringify({ draining }),
+    }),
+  createOpsWsTicket: () =>
+    fetchJson<{ ticket: string; expires_in: number }>("/api/ops/ws-ticket", {
+      method: "POST",
+    }),
+};
+
+export function useOpsStream(onEvent: (event: OpsEvent) => void): {
+  connected: boolean;
+} {
+  const [connected, setConnected] = useState(false);
+  const onEventRef = useRef(onEvent);
+  onEventRef.current = onEvent;
+
+  useEffect(() => {
+    let active = true;
+    let attempt = 0;
+    let socket: WebSocket | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleReconnect = () => {
+      if (!active) return;
+      setConnected(false);
+      attempt += 1;
+      const delay = Math.min(5000, 400 * 2 ** Math.min(attempt, 4));
+      timer = setTimeout(() => {
+        void connect();
+      }, delay);
+    };
+
+    const connect = async () => {
+      if (!active) return;
+      let ticket = "";
+      try {
+        const res = await api.createOpsWsTicket();
+        if (!active) return;
+        ticket = res.ticket || "";
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      if (!ticket || !active) {
+        scheduleReconnect();
+        return;
+      }
+      socket = new WebSocket(toWsUrl(`/ws/ops?ticket=${encodeURIComponent(ticket)}`));
+      socket.onopen = () => {
+        if (!active) return;
+        attempt = 0;
+        setConnected(true);
+      };
+      socket.onmessage = (msg) => {
+        if (!active) return;
+        let parsed: OpsEvent;
+        try {
+          parsed = JSON.parse(String(msg.data)) as OpsEvent;
+        } catch (err) {
+          console.warn("Malformed /ws/ops frame ignored", err);
+          return;
+        }
+        onEventRef.current(parsed);
+      };
+      socket.onclose = () => {
+        scheduleReconnect();
+      };
+      socket.onerror = () => {
+        socket?.close();
+      };
+    };
+
+    void connect();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+      socket?.close();
+    };
+  }, []);
+
+  return { connected };
+}
+
+export interface SimulatorMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  interrupted?: boolean;
+  streaming?: boolean;
+  handoffData?: string;
+}
+
+export interface StartCallConfig {
+  fromNumber: string;
+  customParameters?: Record<string, unknown>;
+}
+
+export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
+  const socketRef = useRef<WebSocket | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  const [callSid, setCallSid] = useState<string | null>(null);
+  const [messages, setMessages] = useState<SimulatorMessage[]>([]);
+  const [frames, setFrames] = useState<RelayWireFrame[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [handoffData, setHandoffData] = useState<string | null>(null);
+  const assistantTextRef = useRef("");
+  const streamingRef = useRef(false);
+
+  const updateStreaming = useCallback((value: boolean) => {
+    streamingRef.current = value;
+    setStreaming(value);
+  }, []);
+
+  const pushFrame = useCallback(
+    (direction: "inbound" | "outbound", frame_type: string, payload: Record<string, unknown>) => {
+      setFrames((prev) => [
+        ...prev.slice(-119),
+        {
+          direction,
+          frame_type,
+          payload,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    },
+    [],
+  );
+
+  const disconnect = useCallback(() => {
+    socketRef.current?.close();
+    socketRef.current = null;
+    setConnected(false);
+    updateStreaming(false);
+  }, [updateStreaming]);
+
+  useEffect(() => () => disconnect(), [disconnect]);
+
+  const startCall = useCallback(
+    (config: StartCallConfig) => {
+      disconnect();
+      setError(null);
+      setMessages([]);
+      setFrames([]);
+      setHandoffData(null);
+      assistantTextRef.current = "";
+
+      const sid = `CA_SIM_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
+      const sessionId = `SES_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
+      setCallSid(sid);
+
+      const ws = new WebSocket(toWsUrl("/ws/conversation-relay"));
+      socketRef.current = ws;
+
+      ws.onopen = () => {
+        if (socketRef.current !== ws) return;
+        setConnected(true);
+        const setupPayload: Record<string, unknown> = {
+          type: "setup",
+          sessionId,
+          callSid: sid,
+          accountSid: "AC_SIMULATOR",
+          from: config.fromNumber,
+          to: "+18005550199",
+          customParameters: config.customParameters ?? {},
+        };
+        ws.send(JSON.stringify(setupPayload));
+        pushFrame("outbound", "setup", setupPayload);
+        onCallStarted?.(sid);
+      };
+
+      ws.onmessage = (event) => {
+        if (socketRef.current !== ws) return;
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(String(event.data)) as Record<string, unknown>;
+        } catch {
+          setError("Received malformed JSON frame from ConversationRelay WebSocket.");
+          return;
+        }
+        const type = String(payload.type ?? "unknown");
+        pushFrame("inbound", type, payload);
+
+        if (type === "text") {
+          const token = String(payload.token ?? "");
+          const last = Boolean(payload.last);
+          updateStreaming(!last);
+          if (token) {
+            assistantTextRef.current += token;
+            const textSnapshot = assistantTextRef.current;
+            setMessages((prev) => {
+              const tail = prev[prev.length - 1];
+              if (tail && tail.role === "assistant" && tail.streaming) {
+                return [...prev.slice(0, -1), { ...tail, text: textSnapshot, streaming: !last }];
+              }
+              return [
+                ...prev,
+                {
+                  id: `msg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+                  role: "assistant",
+                  text: textSnapshot,
+                  streaming: !last,
+                },
+              ];
+            });
+          } else if (last) {
+            setMessages((prev) => {
+              const tail = prev[prev.length - 1];
+              if (tail && tail.role === "assistant" && tail.streaming) {
+                return [...prev.slice(0, -1), { ...tail, streaming: false }];
+              }
+              return prev;
+            });
+          }
+          if (last) {
+            assistantTextRef.current = "";
+          }
+        } else if (type === "end") {
+          const rawHandoff = String(payload.handoffData ?? "{}");
+          setHandoffData(rawHandoff);
+          updateStreaming(false);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `end_${Date.now()}`,
+              role: "system",
+              text: "Warm handoff session ended and transferred with structured handoffData.",
+              handoffData: rawHandoff,
+            },
+          ]);
+        }
+      };
+
+      ws.onerror = () => {
+        if (socketRef.current !== ws) return;
+        setError("Could not connect to ConversationRelay WebSocket. Ensure backend is running.");
+      };
+
+      ws.onclose = () => {
+        if (socketRef.current !== ws) return;
+        setConnected(false);
+        updateStreaming(false);
+      };
+    },
+    [disconnect, onCallStarted, pushFrame, updateStreaming],
+  );
+
+  const sendPrompt = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
+      assistantTextRef.current = "";
+      const payload = { type: "prompt", voicePrompt: trimmed, lang: "en-US", last: true };
+      socketRef.current.send(JSON.stringify(payload));
+      pushFrame("outbound", "prompt", payload);
+      updateStreaming(true);
+      setMessages((prev) => [
+        ...prev,
+        { id: `u_${Date.now()}`, role: "user", text: trimmed },
+      ]);
+    },
+    [pushFrame, updateStreaming],
+  );
+
+  const sendDtmf = useCallback(
+    (digit: string) => {
+      if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
+      const wasStreaming = streamingRef.current;
+      assistantTextRef.current = "";
+      updateStreaming(false);
+      const payload = { type: "dtmf", digit };
+      socketRef.current.send(JSON.stringify(payload));
+      pushFrame("outbound", "dtmf", payload);
+      setMessages((prev) => {
+        const next = [...prev];
+        const tail = next[next.length - 1];
+        if (wasStreaming && tail && tail.role === "assistant" && tail.streaming) {
+          next[next.length - 1] = { ...tail, streaming: false, interrupted: true };
+        }
+        next.push({ id: `d_${Date.now()}_${digit}`, role: "user", text: `[DTMF ${digit}]` });
+        return next;
+      });
+    },
+    [pushFrame, updateStreaming],
+  );
+
+  const sendInterrupt = useCallback(
+    (utteranceOverride?: string) => {
+      if (
+        !streamingRef.current ||
+        !socketRef.current ||
+        socketRef.current.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+      const heard =
+        utteranceOverride ??
+        (assistantTextRef.current.trim().split(/\s+/).slice(0, 6).join(" ") || "");
+      const payload = {
+        type: "interrupt",
+        utteranceUntilInterrupt: heard,
+        durationUntilInterruptMs: 420,
+      };
+      socketRef.current.send(JSON.stringify(payload));
+      pushFrame("outbound", "interrupt", payload);
+      updateStreaming(false);
+      assistantTextRef.current = "";
+      setMessages((prev) => {
+        const tail = prev[prev.length - 1];
+        if (tail && tail.role === "assistant") {
+          return [
+            ...prev.slice(0, -1),
+            { ...tail, text: heard || tail.text, streaming: false, interrupted: true },
+          ];
+        }
+        return prev;
+      });
+    },
+    [pushFrame, updateStreaming],
+  );
+
+  return {
+    connected,
+    streaming,
+    callSid,
+    messages,
+    frames,
+    error,
+    handoffData,
+    startCall,
+    disconnect,
+    sendPrompt,
+    sendDtmf,
+    sendInterrupt,
+  };
+}

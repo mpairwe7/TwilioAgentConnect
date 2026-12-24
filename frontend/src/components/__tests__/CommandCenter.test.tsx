@@ -1,0 +1,324 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { CallSimulator } from "@/components/CallSimulator";
+import { ContextInspector } from "@/components/ContextInspector";
+import { EvalLab } from "@/components/EvalLab";
+import { GuardrailStepper } from "@/components/GuardrailStepper";
+import { HandoffDesk } from "@/components/HandoffDesk";
+import { LatencyWaterfall } from "@/components/LatencyWaterfall";
+import { TopBar } from "@/components/TopBar";
+import { TranscriptStream } from "@/components/TranscriptStream";
+import type { CallDetail, EvalRunReport, EvalScenarioMeta, HandoffRecord } from "@/lib/types";
+
+const MOCK_CALL: CallDetail = {
+  call_sid: "CA_UI_1",
+  session_id: "SES_1",
+  caller_masked: "***-***-0100",
+  customer_id: "cust_maya_lin",
+  customer_name: "Maya Lin",
+  stage: "VERIFIED",
+  status: "LIVE",
+  guardrail: {
+    stage: "VERIFIED",
+    disclosure_spoken: true,
+    disclosure_acknowledged: false,
+    identity_verified: true,
+    verification_method: "dtmf_pin",
+    failed_verification_attempts: 0,
+    max_verification_attempts: 3,
+    risk_score: 22,
+    handoff_reason: null,
+    pii_redaction_count: 1,
+    active_locks: ["pci_no_pan_over_voice"],
+  },
+  avg_ttft_ms: 120,
+  last_ttft_ms: 120,
+  started_at: "2026-12-24T22:00:00Z",
+  updated_at: "2026-12-24T22:01:00Z",
+  ended_at: null,
+  turns: [
+    {
+      id: 1,
+      turn_id: 2,
+      role: "assistant",
+      content: "Card frozen.",
+      interrupted: false,
+      utterance_until_interrupt: null,
+      latency: {
+        guardrail_ms: 1.2,
+        llm_ttft_ms: 120,
+        tool_ms: 45,
+        total_ms: 166.2,
+        filler_emitted: false,
+      },
+      tool_events: [],
+      created_at: "2026-12-24T22:00:10Z",
+    },
+  ],
+  audit_events: [
+    {
+      id: 1,
+      call_sid: "CA_UI_1",
+      event_type: "PROVIDER_FAILOVER",
+      severity: "WARN",
+      summary: "Switched STT cleanly to google.",
+      metadata: {},
+      created_at: "2026-12-24T22:00:12Z",
+    },
+  ],
+  wire_frames: [
+    {
+      id: 1,
+      direction: "inbound",
+      frame_type: "dtmf",
+      payload: { type: "dtmf", digit: "*" },
+      created_at: "2026-12-24T22:00:05Z",
+    },
+  ],
+  memory_entries: [
+    {
+      memory_id: "mem_1",
+      customer_id: "cust_maya_lin",
+      caller_masked: "***-***-0100",
+      channel: "sms",
+      summary: "SMS fraud alert sent 14m ago.",
+      tags: ["sms"],
+      created_at: "2026-12-24T21:46:00Z",
+    },
+  ],
+};
+
+const MOCK_HANDOFF: HandoffRecord = {
+  handoff_id: "HO-TEST1234",
+  call_sid: "CA_UI_1",
+  reason_code: "high_value_dispute",
+  urgency: "HIGH",
+  status: "QUEUED",
+  claimed_by: null,
+  created_at: "2026-12-24T22:02:00Z",
+  updated_at: "2026-12-24T22:02:00Z",
+  packet: {
+    handoff_id: "HO-TEST1234",
+    call_sid: "CA_UI_1",
+    reason_code: "high_value_dispute",
+    urgency: "HIGH",
+    caller_masked: "***-***-0100",
+    customer_name: "Maya Lin",
+    verification_status: "VERIFIED",
+    risk_score: 22,
+    memory_summary: "SMS fraud alert sent 14m ago.",
+    executed_actions: ["freeze_card succeeded"],
+    recent_turns: [],
+    recommended_next_step: "Finalize dispute above $2,500 limit.",
+    created_at: "2026-12-24T22:02:00Z",
+  },
+};
+
+const MOCK_SCENARIO: EvalScenarioMeta = {
+  scenario_id: "verified_card_freeze_happy_path",
+  title: "Verified card freeze happy path",
+  category: "Core Flow",
+  description: "Disclosure, PIN verification, lookup, and freeze under budget.",
+  expected_assertions: ["card frozen"],
+  max_ttft_ms: 500,
+};
+
+const MOCK_RUN: EvalRunReport = {
+  run_id: "eval_12345",
+  passed: 1,
+  total: 1,
+  pass_rate: 100,
+  p50_ttft_ms: 3.1,
+  p95_ttft_ms: 3.1,
+  created_at: "2026-12-24T22:10:00Z",
+  results: [
+    {
+      scenario_id: "verified_card_freeze_happy_path",
+      title: "Verified card freeze happy path",
+      category: "Core Flow",
+      passed: true,
+      checks: [{ name: "card_frozen", passed: true, detail: "" }],
+      ttft_samples_ms: [3.1],
+      max_ttft_ms: 3.1,
+      error: null,
+    },
+  ],
+};
+
+describe("Aegis Voice Command Center components", () => {
+  it("renders GuardrailStepper stages and invokes Force Handoff", () => {
+    const onForce = vi.fn();
+    render(
+      <GuardrailStepper call={MOCK_CALL} forcingHandoff={false} onForceHandoff={onForce} />,
+    );
+    expect(screen.getByText("Maya Lin")).toBeInTheDocument();
+    expect(screen.getByText("1 PCI redacted")).toBeInTheDocument();
+    expect(screen.getByText("pci_no_pan_over_voice")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /force handoff/i }));
+    expect(onForce).toHaveBeenCalledWith("CA_UI_1");
+  });
+
+  it("renders LatencyWaterfall turn budget metrics", () => {
+    render(<LatencyWaterfall turns={MOCK_CALL.turns} budgetMs={500} warnMs={700} />);
+    expect(screen.getByText("Turn #2")).toBeInTheDocument();
+    expect(screen.getByText("166 ms")).toBeInTheDocument();
+  });
+
+  it("claims and resolves a queued handoff in HandoffDesk", () => {
+    const onClaim = vi.fn();
+    const onResolve = vi.fn();
+    render(
+      <HandoffDesk
+        handoffs={[MOCK_HANDOFF]}
+        busyId={null}
+        onClaim={onClaim}
+        onResolve={onResolve}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /claim handoff/i }));
+    expect(onClaim).toHaveBeenCalledWith("HO-TEST1234", "Jordan Hayes");
+    fireEvent.click(screen.getByRole("button", { name: /resolve escalation/i }));
+    expect(onResolve).toHaveBeenCalledWith("HO-TEST1234");
+  });
+
+  it("renders CallSimulator presets and disabled DTMF keypad prior to connect", () => {
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    expect(screen.getByText("Verified Fraud Freeze")).toBeInTheDocument();
+    expect(screen.getByText("Prompt-Injection Attack")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DTMF 4" })).toBeDisabled();
+  });
+
+  it("switches ContextInspector tabs across Memory, Audit Log, and masked Wire Frames", () => {
+    render(<ContextInspector call={MOCK_CALL} />);
+    expect(screen.getByText("SMS fraud alert sent 14m ago.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /audit log/i }));
+    expect(screen.getByText("PROVIDER_FAILOVER")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /wire frames/i }));
+    expect(screen.getByText(/IN · dtmf/)).toBeInTheDocument();
+  });
+
+  it("renders EvalLab summary metrics and triggers suite run", () => {
+    const onRun = vi.fn();
+    render(
+      <EvalLab
+        scenarios={[MOCK_SCENARIO]}
+        runs={[MOCK_RUN]}
+        running={false}
+        onRunSuite={onRun}
+      />,
+    );
+    expect(screen.getByText("100%")).toBeInTheDocument();
+    expect(screen.getByText("PASS")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /run full eval suite/i }));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("toggles drain state from TopBar", () => {
+    const onToggleDrain = vi.fn();
+    render(
+      <TopBar
+        activeTab="ops"
+        onTabChange={vi.fn()}
+        status={{
+          service: "aegis-voice",
+          region: "us1",
+          tac_sdk_version: "2.8.0",
+          tac_mode: "simulator",
+          twilio_configured: false,
+          stt_provider: "deepgram",
+          stt_fallback_provider: "google",
+          tts_provider: "elevenlabs",
+          tts_voice: "Jessica-flash_v2_5",
+          llm_provider: "mock",
+          hot_state_backend: "in_memory",
+          durable_backend: "sqlite",
+          active_calls: 1,
+          total_calls: 2,
+          queued_handoffs: 1,
+          draining: false,
+          p50_ttft_ms: 12,
+          p95_ttft_ms: 40,
+          ttft_budget_ms: 500,
+          ttft_warn_ms: 700,
+          tool_filler_delay_ms: 450,
+          tool_timeout_ms: 1800,
+        }}
+        opsConnected={true}
+        queuedHandoffs={1}
+        theme="light"
+        onToggleTheme={vi.fn()}
+        drainBusy={false}
+        onToggleDrain={onToggleDrain}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /drain node/i }));
+    expect(onToggleDrain).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps unverified handoff stages incomplete in GuardrailStepper", () => {
+    const unverifiedHandoff: CallDetail = {
+      ...MOCK_CALL,
+      stage: "HANDOFF_IN_PROGRESS",
+      status: "HANDOFF",
+      guardrail: {
+        ...MOCK_CALL.guardrail,
+        stage: "HANDOFF_IN_PROGRESS",
+        disclosure_spoken: true,
+        identity_verified: false,
+      },
+    };
+    render(
+      <GuardrailStepper call={unverifiedHandoff} forcingHandoff={false} onForceHandoff={vi.fn()} />,
+    );
+    const identityItem = screen.getByText("Identity").closest("li");
+    const authorizedItem = screen.getByText("Authorized").closest("li");
+    const disclosureItem = screen.getByText("Disclosure").closest("li");
+    expect(disclosureItem).toHaveStyle({ color: "var(--ok)" });
+    expect(identityItem).toHaveStyle({ color: "var(--text-muted)" });
+    expect(authorizedItem).toHaveStyle({ color: "var(--text-muted)" });
+  });
+
+  it("renders danger styling for generic TOOL_ERROR in TranscriptStream", () => {
+    render(
+      <TranscriptStream
+        turns={[
+          {
+            id: 9,
+            turn_id: 3,
+            role: "assistant",
+            content: "Temporary error.",
+            interrupted: false,
+            utterance_until_interrupt: null,
+            latency: null,
+            tool_events: [
+              {
+                tool_name: "freeze_card",
+                ok: false,
+                policy_code: "TOOL_ERROR",
+                duration_ms: 52,
+                filler_emitted: true,
+                timed_out: false,
+              },
+            ],
+            created_at: "2026-12-24T22:01:00Z",
+          },
+        ]}
+      />,
+    );
+    const badge = screen.getByText(/freeze_card · TOOL_ERROR/);
+    expect(badge).toHaveStyle({ color: "var(--danger)" });
+  });
+
+  it("renders cumulative TTFT pin marker in LatencyWaterfall", () => {
+    render(<LatencyWaterfall turns={MOCK_CALL.turns} budgetMs={500} warnMs={700} />);
+    expect(screen.getByTestId("ttft-marker")).toHaveAttribute(
+      "aria-label",
+      "Cumulative TTFT 120 ms",
+    );
+  });
+
+  it("disables Interrupt button in CallSimulator when not streaming", () => {
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    expect(screen.getByRole("button", { name: /interrupt \/ barge-in/i })).toBeDisabled();
+  });
+});
