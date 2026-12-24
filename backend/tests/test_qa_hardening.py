@@ -1089,7 +1089,9 @@ def test_draining_twiml_registers_claimable_handoff_room() -> None:
         )
         assert replay.status_code == 200
         after_replay = [
-            h for h in client.get("/api/handoffs").json()["handoffs"] if h["handoff_id"] == "CA_DRAIN_DESK"
+            h
+            for h in client.get("/api/handoffs").json()["handoffs"]
+            if h["handoff_id"] == "CA_DRAIN_DESK"
         ]
         assert len(after_replay) == 1
         assert after_replay[0]["status"] == "CLAIMED"
