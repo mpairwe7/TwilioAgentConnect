@@ -47,3 +47,20 @@ def test_eval_scenarios_endpoint() -> None:
         assert res.status_code == 200
         scenarios = res.json()["scenarios"]
         assert len(scenarios) == 6
+
+
+def test_operator_api_key_enforced_when_configured() -> None:
+    app = create_app(
+        Settings(
+            database_url="sqlite:///:memory:",
+            llm_provider="mock",
+            operator_api_key="secret-ops-key",
+        )
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/system/status").status_code == 401
+        assert client.get("/api/system/status", headers={"X-API-Key": "wrong"}).status_code == 401
+        assert (
+            client.get("/api/system/status", headers={"X-API-Key": "secret-ops-key"}).status_code
+            == 200
+        )

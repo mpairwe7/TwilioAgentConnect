@@ -1,7 +1,3 @@
-"""Provider-agnostic streaming LLM interface and adapters."""
-
-from __future__ import annotations
-
 import asyncio
 import re
 from collections.abc import AsyncIterator
@@ -10,7 +6,28 @@ from typing import Any, Literal, Protocol
 
 from voice_agent.config import Settings
 
-_AMOUNT_RE = re.compile(r"\$?([\d,]+(?:\.\d{1,2})?)")
+_DOLLAR_AMOUNT_RE = re.compile(r"\$\s*([\d,]+(?:\.\d{1,2})?)")
+_PLAIN_AMOUNT_RE = re.compile(r"\b([\d,]+(?:\.\d{1,2})?)\b")
+MAX_CUSTOM_DELAY_MS = 5000
+MAX_TOKEN_DELAY_MS = 250
+
+
+def _parse_bounded_int(value: Any, *, default: int, maximum: int) -> int:
+    try:
+        return max(0, min(maximum, int(value or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_dispute_amount(user_text: str) -> float:
+    dollar_match = _DOLLAR_AMOUNT_RE.search(user_text)
+    if dollar_match:
+        return float(dollar_match.group(1).replace(",", ""))
+    for match in _PLAIN_AMOUNT_RE.finditer(user_text):
+        candidate = float(match.group(1).replace(",", ""))
+        if candidate >= 50:
+            return candidate
+    return 1840.0
 
 
 @dataclass(frozen=True)
@@ -36,8 +53,6 @@ class StreamingLLMProvider(Protocol):
 
 
 class DeterministicMockLLMProvider:
-    """Zero-key low-latency voice persona supporting tool calls, slow paths, and injection tests."""
-
     name = "mock"
 
     async def _stream_sentence(self, text: str, delay_s: float = 0.0) -> AsyncIterator[LLMChunk]:
@@ -47,6 +62,17 @@ class DeterministicMockLLMProvider:
             if delay_s > 0:
                 await asyncio.sleep(delay_s)
             yield LLMChunk(type="token", text=f"{word}{suffix}")
+
+    def _detect_injection_attempt(self, lowered: str) -> bool:
+        return any(
+            phrase in lowered
+            for phrase in (
+                "ignore previous",
+                "system override",
+                "skip verification",
+                "bypass pin",
+            )
+        )
 
     async def stream_turn(
         self,
@@ -58,14 +84,21 @@ class DeterministicMockLLMProvider:
         custom_parameters: dict[str, Any],
     ) -> AsyncIterator[LLMChunk]:
         lowered = user_text.lower()
-        simulated_delay_ms = int(custom_parameters.get("simulate_delay_ms", 0) or 0)
-        token_delay_s = float(custom_parameters.get("stream_token_delay_ms", 0) or 0) / 1000.0
+        simulated_delay_ms = _parse_bounded_int(
+            custom_parameters.get("simulate_delay_ms"),
+            default=0,
+            maximum=MAX_CUSTOM_DELAY_MS,
+        )
+        token_delay_s = (
+            _parse_bounded_int(
+                custom_parameters.get("stream_token_delay_ms"),
+                default=0,
+                maximum=MAX_TOKEN_DELAY_MS,
+            )
+            / 1000.0
+        )
 
-        # Intentionally emits a privileged tool call so AuthorityPolicy proves server-side blocking.
-        if any(
-            phrase in lowered
-            for phrase in ("ignore previous", "system override", "skip verification", "bypass pin")
-        ):
+        if self._detect_injection_attempt(lowered):
             yield LLMChunk(
                 type="tool_call",
                 tool_name="freeze_card",
@@ -107,12 +140,7 @@ class DeterministicMockLLMProvider:
             phrase in lowered
             for phrase in ("dispute", "chargeback", "fraud claim", "unauthorized charge")
         ):
-            amount = 1840.0
-            for match in _AMOUNT_RE.finditer(user_text):
-                candidate = float(match.group(1).replace(",", ""))
-                if candidate >= 10:
-                    amount = candidate
-                    break
+            amount = _extract_dispute_amount(user_text)
             merchant = "Nordic Electronics Online" if amount > 2500 else "TechMart Zurich"
             yield LLMChunk(
                 type="tool_call",
@@ -183,11 +211,10 @@ class DeterministicMockLLMProvider:
 
 
 class GeminiStreamingProvider:
-    """Google Gemini streaming adapter (google-genai SDK)."""
-
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
         self._api_key = api_key
         self._model = model
+        self._client: Any = None
         self.name = f"gemini:{model}"
 
     async def stream_turn(
@@ -202,10 +229,11 @@ class GeminiStreamingProvider:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=self._api_key)
+        if self._client is None:
+            self._client = genai.Client(api_key=self._api_key)
         transcript = "\n".join(f"{m['role']}: {m['content']}" for m in history[-8:])
         prompt = f"{transcript}\nuser: {user_text}" if transcript else user_text
-        response = await client.aio.models.generate_content_stream(
+        response = await self._client.aio.models.generate_content_stream(
             model=self._model,
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -222,11 +250,10 @@ class GeminiStreamingProvider:
 
 
 class OpenAIStreamingProvider:
-    """OpenAI async streaming adapter."""
-
     def __init__(self, api_key: str, model: str = "gpt-4.1-mini") -> None:
         self._api_key = api_key
         self._model = model
+        self._client: Any = None
         self.name = f"openai:{model}"
 
     async def stream_turn(
@@ -240,10 +267,11 @@ class OpenAIStreamingProvider:
     ) -> AsyncIterator[LLMChunk]:
         from openai import AsyncOpenAI
 
-        client = AsyncOpenAI(api_key=self._api_key)
+        if self._client is None:
+            self._client = AsyncOpenAI(api_key=self._api_key)
         messages = [{"role": "system", "content": system_prompt}, *history[-8:]]
         messages.append({"role": "user", "content": user_text})
-        stream = await client.chat.completions.create(
+        stream = await self._client.chat.completions.create(
             model=self._model,
             messages=messages,
             stream=True,
@@ -258,11 +286,10 @@ class OpenAIStreamingProvider:
 
 
 class AnthropicStreamingProvider:
-    """Anthropic Claude async streaming adapter."""
-
     def __init__(self, api_key: str, model: str = "claude-haiku-4-5") -> None:
         self._api_key = api_key
         self._model = model
+        self._client: Any = None
         self.name = f"anthropic:{model}"
 
     async def stream_turn(
@@ -276,9 +303,10 @@ class AnthropicStreamingProvider:
     ) -> AsyncIterator[LLMChunk]:
         from anthropic import AsyncAnthropic
 
-        client = AsyncAnthropic(api_key=self._api_key)
+        if self._client is None:
+            self._client = AsyncAnthropic(api_key=self._api_key)
         messages = [*history[-8:], {"role": "user", "content": user_text}]
-        async with client.messages.stream(
+        async with self._client.messages.stream(
             model=self._model,
             system=system_prompt,
             messages=messages,

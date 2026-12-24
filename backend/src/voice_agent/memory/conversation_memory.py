@@ -1,15 +1,14 @@
-"""Canonical cross-session Conversation Memory client (Twilio REST + local store)."""
-
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
+import structlog
 
 from voice_agent.config import Settings
 from voice_agent.security.redaction import PIIRedactor
 from voice_agent.stores.durable import DurableStore
+
+logger = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -45,8 +44,6 @@ class ConversationMemoryClient(Protocol):
 
 
 class LocalCanonicalMemoryClient:
-    """Durable-store-backed Conversation Memory for zero-key local execution and evals."""
-
     def __init__(self, durable: DurableStore) -> None:
         self._durable = durable
 
@@ -76,8 +73,6 @@ class LocalCanonicalMemoryClient:
 
 
 class TwilioConversationMemoryClient:
-    """Twilio Conversation Memory / Orchestrator REST adapter with 600 ms hard timeout."""
-
     def __init__(
         self,
         account_sid: str,
@@ -104,14 +99,31 @@ class TwilioConversationMemoryClient:
                     params={"PageSize": 5},
                 )
                 resp.raise_for_status()
+                body = resp.json()
+            remote_entries = [
+                {
+                    "memory_id": str(c.get("sid", "")),
+                    "customer_id": customer_id,
+                    "caller_masked": PIIRedactor.redact_phone(caller_phone),
+                    "channel": "twilio_conversations",
+                    "summary": PIIRedactor.redact(
+                        str(c.get("friendly_name") or c.get("unique_name") or "Conversation record")
+                    ).text,
+                    "tags": ["twilio_memory"],
+                    "created_at": str(c.get("date_updated") or c.get("date_created") or ""),
+                }
+                for c in body.get("conversations", [])
+                if isinstance(c, dict)
+            ]
             local = await self._fallback.load_context(caller_phone, customer_id)
             return CallerMemoryContext(
                 caller_phone=caller_phone,
-                entries=local.entries,
+                entries=[*remote_entries, *local.entries],
                 source="twilio_memory",
                 degraded=False,
             )
-        except Exception:
+        except httpx.HTTPError as exc:
+            logger.warning("twilio_memory_load_failed", error=str(exc))
             local = await self._fallback.load_context(caller_phone, customer_id)
             return CallerMemoryContext(
                 caller_phone=caller_phone,

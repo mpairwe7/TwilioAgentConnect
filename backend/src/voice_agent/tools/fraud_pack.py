@@ -1,7 +1,3 @@
-"""Card Fraud & Emergency Account Recovery modular domain tool pack."""
-
-from __future__ import annotations
-
 import asyncio
 from typing import Any
 
@@ -10,16 +6,20 @@ from voice_agent.memory.conversation_memory import ConversationMemoryClient
 from voice_agent.stores.durable import DurableStore
 from voice_agent.tools.runner import ToolSpec
 
+MAX_SIMULATED_DELAY_MS = 5000
+
 
 def build_fraud_domain_pack(
     durable: DurableStore,
     memory: ConversationMemoryClient,
     default_timeout_ms: int = 1800,
 ) -> dict[str, ToolSpec]:
-    """Build isolated, testable tool specs for the fraud & account recovery workflow."""
-
     async def _maybe_delay(args: dict[str, Any]) -> None:
-        delay_ms = int(args.get("simulate_delay_ms", 0) or 0)
+        raw_delay = args.get("simulate_delay_ms", 0) or 0
+        try:
+            delay_ms = max(0, min(MAX_SIMULATED_DELAY_MS, int(raw_delay)))
+        except (TypeError, ValueError):
+            delay_ms = 0
         if delay_ms > 0:
             await asyncio.sleep(delay_ms / 1000.0)
 
@@ -102,12 +102,13 @@ def build_fraud_domain_pack(
     async def request_replacement_card(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         await _maybe_delay(args)
         expedited = bool(args.get("expedited", True))
+        shipping_tier = "expedited" if expedited else "standard"
         eta = "1 to 2 business days" if expedited else "5 to 7 business days"
         return {
             "expedited": expedited,
             "eta": eta,
             "spoken_response": (
-                f"Your replacement card request is queued for expedited shipping arriving in {eta} "
+                f"Your replacement card request is queued for {shipping_tier} shipping arriving in {eta} "
                 "at your verified address on file."
             ),
         }

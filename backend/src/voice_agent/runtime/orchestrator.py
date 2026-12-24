@@ -1,10 +1,8 @@
-"""ConversationRelay turn orchestrator with barge-in cancellation, guardrails, and telemetry."""
-
-from __future__ import annotations
-
 import asyncio
+import hashlib
 import time
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from voice_agent.config import Settings
@@ -50,8 +48,6 @@ _SYSTEM_PROMPT = (
 
 
 class TurnOrchestrator:
-    """Manages one live ConversationRelay call session with race-free barge-in control."""
-
     def __init__(
         self,
         *,
@@ -108,9 +104,14 @@ class TurnOrchestrator:
             await self._durable.append_wire_frame(self.call_sid, "outbound", msg.type, payload)
 
     async def _emit_token(self, turn_id: int, token: str, *, last: bool = False) -> bool:
-        if turn_id != self.active_turn_id or self._closed:
-            return False
-        await self._emit_wire(TextTokenMessage(token=token, last=last, interruptible=True))
+        async with self._send_lock:
+            if turn_id != self.active_turn_id or self._closed:
+                return False
+            msg = TextTokenMessage(token=token, last=last, interruptible=True)
+            await self._send(msg)
+            payload = msg.model_dump(by_alias=True)
+        if self.call_sid:
+            await self._durable.append_wire_frame(self.call_sid, "outbound", msg.type, payload)
         return True
 
     async def _persist_call_state(self, *, ended: bool = False) -> None:
@@ -122,11 +123,7 @@ class TurnOrchestrator:
             else None
         )
         last_ttft = round(self._ttft_samples[-1], 2) if self._ttft_samples else None
-        ended_at = None
-        if ended:
-            from datetime import UTC, datetime
-
-            ended_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        ended_at = datetime.now(UTC).isoformat().replace("+00:00", "Z") if ended else None
         record = {
             "call_sid": self.call_sid,
             "session_id": self.session_id,
@@ -167,9 +164,8 @@ class TurnOrchestrator:
         setup_wire["from"] = self.caller_masked
         await self._durable.append_wire_frame(self.call_sid, "inbound", "setup", setup_wire)
 
-        rate_count = await self._hot_state.increment_rate_limit(
-            self.caller_masked, window_seconds=60
-        )
+        rate_key = hashlib.sha256(self.caller_phone.encode("utf-8")).hexdigest()[:16]
+        rate_count = await self._hot_state.increment_rate_limit(rate_key, window_seconds=60)
         if rate_count > self._settings.rate_limit_max_calls_per_minute:
             await self._durable.append_audit_event(
                 self.call_sid,
@@ -203,15 +199,6 @@ class TurnOrchestrator:
             },
         )
 
-        # Deterministic recorded-call disclosure before any privileged intent can execute.
-        self.guardrails.record_disclosure_spoken()
-        await self._durable.append_audit_event(
-            self.call_sid,
-            "DISCLOSURE_SPOKEN",
-            "INFO",
-            "Mandatory recorded-call fraud protection disclosure delivered.",
-        )
-
         self.active_turn_id += 1
         greeting = self._build_opening_greeting()
         self._history.append({"role": "assistant", "content": greeting})
@@ -229,8 +216,16 @@ class TurnOrchestrator:
             },
         )
         self._persisted_assistant_turns.add(self.active_turn_id)
+        emitted = await self._emit_token(self.active_turn_id, greeting, last=True)
+        if emitted:
+            self.guardrails.record_disclosure_spoken()
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "DISCLOSURE_SPOKEN",
+                "INFO",
+                "Mandatory recorded-call fraud protection disclosure delivered.",
+            )
         await self._persist_call_state()
-        await self._emit_token(self.active_turn_id, greeting, last=True)
 
     def _build_opening_greeting(self) -> str:
         if self.customer and self.memory_context.entries:
@@ -243,13 +238,14 @@ class TurnOrchestrator:
         return self._settings.welcome_greeting
 
     async def cancel_active_turn(self) -> None:
-        if self._active_task is not None and not self._active_task.done():
-            self._active_task.cancel()
+        task = self._active_task
+        self._active_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
             try:
-                await self._active_task
+                await task
             except asyncio.CancelledError:
                 pass
-        self._active_task = None
 
     async def handle_interrupt(self, event: InterruptEvent) -> None:
         interrupted_turn = self.active_turn_id
@@ -304,6 +300,7 @@ class TurnOrchestrator:
         )
 
     async def handle_dtmf(self, event: DtmfEvent) -> None:
+        await self.cancel_active_turn()
         masked_digit = "#" if event.digit == "#" else "*"
         await self._durable.append_wire_frame(
             self.call_sid, "inbound", "dtmf", {"type": "dtmf", "digit": masked_digit}
@@ -313,7 +310,8 @@ class TurnOrchestrator:
         if event.digit != "#":
             self._dtmf_buffer.append(event.digit)
 
-        should_verify = event.digit == "#" or len(self._dtmf_buffer) >= 4
+        expected_len = 6 if self._settings.twilio_verify_service_sid else 4
+        should_verify = event.digit == "#" or len(self._dtmf_buffer) >= expected_len
         if not should_verify:
             await self._persist_call_state()
             return
@@ -326,8 +324,17 @@ class TurnOrchestrator:
             code=code,
             customer=self.customer,
         )
+        if method == "twilio_verify_unavailable":
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "VERIFY_UNAVAILABLE",
+                "ERROR",
+                "Verification service unreachable; transferring without penalizing attempts.",
+            )
+            await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
+            return
+
         decision = self.guardrails.submit_verification_attempt(matched=matched, method=method)
-        # Never store or send raw PIN digits to LLM context, transcripts, or audit logs.
         await self._durable.append_audit_event(
             self.call_sid,
             decision.code,
@@ -428,7 +435,7 @@ class TurnOrchestrator:
                 )
                 self._persisted_assistant_turns.add(turn_id)
                 await self._persist_call_state()
-                await self._emit_token(turn_id, reply, last=True)
+                await self._emit_token(turn_id, reply, last=False)
                 await self.trigger_warm_handoff("caller_requested_human", urgency="HIGH")
                 return
 
@@ -572,10 +579,10 @@ class TurnOrchestrator:
                     "tool_events": tool_events,
                 },
             )
-            await self._emit_token(turn_id, "", last=True)
-
             if pending_handoff_reason:
                 await self.trigger_warm_handoff(pending_handoff_reason, urgency="HIGH")
+            else:
+                await self._emit_token(turn_id, "", last=True)
 
         except asyncio.CancelledError:
             raise
@@ -622,7 +629,10 @@ class TurnOrchestrator:
             recent_turns=self._history,
             urgency=urgency,
         )
-        await self._emit_wire(EndSessionMessage(handoffData=packet.model_dump_json()))
+        try:
+            await self._emit_wire(EndSessionMessage(handoffData=packet.model_dump_json()))
+        except Exception:
+            pass
         await self._persist_call_state(ended=True)
         self._closed = True
 

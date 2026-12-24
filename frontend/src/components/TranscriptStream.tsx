@@ -5,9 +5,15 @@ import type { TurnRecord } from "@/lib/types";
 
 interface TranscriptStreamProps {
   turns: TurnRecord[];
+  budgetMs?: number;
+  warnMs?: number;
 }
 
-export function TranscriptStream({ turns }: TranscriptStreamProps) {
+export function TranscriptStream({
+  turns,
+  budgetMs = 500,
+  warnMs = 700,
+}: TranscriptStreamProps) {
   if (turns.length === 0) {
     return (
       <div className="p-4 text-[13px]" style={{ color: "var(--text-secondary)" }}>
@@ -54,9 +60,9 @@ export function TranscriptStream({ turns }: TranscriptStreamProps) {
                     className="font-mono-tech text-[11px]"
                     style={{
                       color:
-                        turn.latency.llm_ttft_ms <= 500
+                        turn.latency.llm_ttft_ms <= budgetMs
                           ? "var(--ok)"
-                          : turn.latency.llm_ttft_ms <= 700
+                          : turn.latency.llm_ttft_ms <= warnMs
                             ? "var(--warn)"
                             : "var(--danger)",
                     }}

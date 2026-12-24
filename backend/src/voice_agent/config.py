@@ -1,7 +1,3 @@
-"""Typed runtime configuration loaded from environment variables."""
-
-from __future__ import annotations
-
 from typing import Literal
 
 from pydantic import Field
@@ -9,8 +5,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Application settings for Aegis Voice backend."""
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -29,6 +23,7 @@ class Settings(BaseSettings):
     twilio_conversation_service_sid: str = ""
     twilio_verify_service_sid: str = ""
     twilio_phone_number: str = ""
+    operator_api_key: str = ""
 
     stt_provider: str = "deepgram"
     stt_fallback_provider: str = "google"

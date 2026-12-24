@@ -1,12 +1,16 @@
-"""Hot session state store interfaces and dev/prod implementations."""
-
-from __future__ import annotations
-
 import json
 import time
 from typing import Any, Protocol
 
 from redis.asyncio import Redis
+
+_RATE_LIMIT_LUA = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+"""
 
 
 class HotStateStore(Protocol):
@@ -26,8 +30,6 @@ class HotStateStore(Protocol):
 
 
 class InMemoryHotStateStore:
-    """Zero-dependency TTL-aware hot state store for local development and tests."""
-
     def __init__(self) -> None:
         self._sessions: dict[str, tuple[float, dict[str, Any]]] = {}
         self._rate_limits: dict[str, tuple[float, int]] = {}
@@ -78,8 +80,6 @@ class InMemoryHotStateStore:
 
 
 class RedisHotStateStore:
-    """Production Redis/Valkey hot session state and rate limit adapter."""
-
     SESSION_PREFIX = "aegis:session:"
     RATE_PREFIX = "aegis:ratelimit:"
 
@@ -107,10 +107,9 @@ class RedisHotStateStore:
 
     async def increment_rate_limit(self, key: str, window_seconds: int = 60) -> int:
         namespaced = f"{self.RATE_PREFIX}{key}"
-        count = int(await self._client.incr(namespaced))
-        if count == 1:
-            await self._client.expire(namespaced, window_seconds)
-        return count
+        script = self._client.register_script(_RATE_LIMIT_LUA)
+        result = await script(keys=[namespaced], args=[str(window_seconds)])
+        return int(result)
 
     async def list_active_call_sids(self) -> list[str]:
         results: list[str] = []

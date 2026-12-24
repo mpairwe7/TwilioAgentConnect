@@ -20,6 +20,26 @@ variable "container_image" {
   description = "ECR image URI for the Aegis Voice TAC FastAPI runtime."
 }
 
+variable "acm_certificate_arn" {
+  type        = string
+  description = "ACM TLS certificate ARN attached to the ALB port 443 listener."
+}
+
+variable "twilio_account_sid" {
+  type        = string
+  description = "Twilio Account SID injected into ECS runtime containers."
+}
+
+variable "llm_provider" {
+  type    = string
+  default = "gemini"
+}
+
+variable "allowed_origins" {
+  type        = string
+  description = "Comma-separated HTTPS origins permitted by CORS."
+}
+
 variable "min_tasks" {
   type    = number
   default = 2

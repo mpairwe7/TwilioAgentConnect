@@ -1,15 +1,14 @@
-"""Timeout-bounded tool runner with deterministic authorization and spoken fillers."""
-
-from __future__ import annotations
-
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import structlog
+
 from voice_agent.guardrails.fsm import GuardrailEngine, RiskTier
 
+logger = structlog.get_logger(__name__)
 ToolHandler = Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any]]]
 FillerCallback = Callable[[str], Awaitable[None]]
 
@@ -39,8 +38,6 @@ class ToolOutcome:
 
 
 class TimeoutToolRunner:
-    """Enforces AuthorityPolicy, spoken fillers before silence threshold, and hard timeouts."""
-
     def __init__(self, filler_delay_ms: int = 450, default_timeout_ms: int = 1800) -> None:
         self.filler_delay_ms = filler_delay_ms
         self.default_timeout_ms = default_timeout_ms
@@ -89,8 +86,10 @@ class TimeoutToolRunner:
             tool_task.cancel()
             try:
                 await tool_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:
+                logger.warning("tool_cleanup_error", tool=spec.name, error=str(exc))
             return ToolOutcome(
                 ok=False,
                 tool_name=spec.name,
@@ -115,9 +114,10 @@ class TimeoutToolRunner:
                 data={"error": str(exc)},
             )
         finally:
-            filler_task.cancel()
+            if not filler_task.done():
+                filler_task.cancel()
             try:
-                await filler_task
+                await asyncio.shield(filler_task)
             except asyncio.CancelledError:
                 pass
 

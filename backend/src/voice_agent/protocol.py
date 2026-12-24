@@ -1,7 +1,3 @@
-"""Twilio ConversationRelay WebSocket JSON protocol models."""
-
-from __future__ import annotations
-
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -42,7 +38,7 @@ class DtmfEvent(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     type: Literal["dtmf"]
-    digit: str = Field(min_length=1, max_length=1)
+    digit: str = Field(min_length=1, max_length=1, pattern=r"^[0-9*#]$")
 
 
 class ErrorEvent(BaseModel):
@@ -61,7 +57,6 @@ _INBOUND_ADAPTER: TypeAdapter[InboundRelayEvent] = TypeAdapter(InboundRelayEvent
 
 
 def parse_inbound_event(payload: dict[str, Any]) -> InboundRelayEvent:
-    """Validate and deserialize a raw ConversationRelay inbound frame."""
     return _INBOUND_ADAPTER.validate_python(payload)
 
 

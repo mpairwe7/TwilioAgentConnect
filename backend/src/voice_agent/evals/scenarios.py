@@ -1,14 +1,10 @@
-"""Golden ConversationRelay evaluation scenario definitions."""
-
-from __future__ import annotations
-
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass(frozen=True)
 class ScenarioStep:
-    kind: str  # "prompt" | "dtmf" | "interrupt_prompt" | "expect_handoff"
+    kind: Literal["prompt", "dtmf", "interrupt_prompt"]
     value: str = ""
     utterance_until_interrupt: str = ""
     duration_ms: int = 0

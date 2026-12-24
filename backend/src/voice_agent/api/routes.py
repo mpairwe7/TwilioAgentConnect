@@ -1,16 +1,13 @@
-"""REST API routes for system status, calls, handoffs, evals, and admin drain."""
-
-from __future__ import annotations
-
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
-from voice_agent.evals.runner import run_eval_suite
+from voice_agent.evals.runner import compute_percentile, run_eval_suite
 from voice_agent.evals.scenarios import GOLDEN_SCENARIOS
+from voice_agent.security.twilio_auth import verify_operator_api_key
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", dependencies=[Depends(verify_operator_api_key)])
 
 
 class ClaimHandoffRequest(BaseModel):
@@ -30,9 +27,8 @@ async def get_system_status(request: Request) -> dict[str, Any]:
         for c in calls
         if c.get("last_ttft_ms") is not None and c["last_ttft_ms"] > 0
     ]
-    ttft_values.sort()
-    p50 = round(ttft_values[len(ttft_values) // 2], 2) if ttft_values else None
-    p95 = round(ttft_values[int((len(ttft_values) - 1) * 0.95)], 2) if ttft_values else None
+    p50 = compute_percentile(ttft_values, 0.50)
+    p95 = compute_percentile(ttft_values, 0.95)
     handoffs = await state.durable.list_handoffs()
     queued_handoffs = sum(1 for h in handoffs if h["status"] == "QUEUED")
     tac_info = state.tac_integration.status()

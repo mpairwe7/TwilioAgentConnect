@@ -40,3 +40,10 @@ async def test_caller_trust_assessment_and_pin_verify() -> None:
 
     bad_pin, _ = await trust.verify_code(phone="+15550100100", code="0000")
     assert bad_pin is False
+
+    prod_trust = CallerTrustService(Settings(app_env="production"))
+    prod_ok, prod_method = await prod_trust.verify_code(
+        phone="+15550100999", code="4821", customer=None
+    )
+    assert prod_ok is False
+    assert prod_method == "missing_customer_profile"

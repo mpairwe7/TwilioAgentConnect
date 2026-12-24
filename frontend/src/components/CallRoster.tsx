@@ -8,6 +8,8 @@ interface CallRosterProps {
   selectedCallSid: string | null;
   statusFilter: "ALL" | "LIVE" | "HANDOFF" | "CLOSED";
   loading: boolean;
+  budgetMs?: number;
+  warnMs?: number;
   onFilterChange: (filter: "ALL" | "LIVE" | "HANDOFF" | "CLOSED") => void;
   onSelectCall: (callSid: string) => void;
   onRefresh: () => void;
@@ -43,10 +45,10 @@ function badgeStyle(status: string): React.CSSProperties {
   };
 }
 
-function ttftColor(ms: number | null): string {
+function ttftColor(ms: number | null, budgetMs: number, warnMs: number): string {
   if (ms === null) return "var(--text-muted)";
-  if (ms <= 500) return "var(--ok)";
-  if (ms <= 700) return "var(--warn)";
+  if (ms <= budgetMs) return "var(--ok)";
+  if (ms <= warnMs) return "var(--warn)";
   return "var(--danger)";
 }
 
@@ -55,6 +57,8 @@ export function CallRoster({
   selectedCallSid,
   statusFilter,
   loading,
+  budgetMs = 500,
+  warnMs = 700,
   onFilterChange,
   onSelectCall,
   onRefresh,
@@ -176,7 +180,7 @@ export function CallRoster({
                       <span className="font-mono-tech truncate">{call.call_sid}</span>
                       <span
                         className="font-mono-tech shrink-0 font-medium"
-                        style={{ color: ttftColor(call.last_ttft_ms) }}
+                        style={{ color: ttftColor(call.last_ttft_ms, budgetMs, warnMs) }}
                       >
                         {call.last_ttft_ms !== null ? `${Math.round(call.last_ttft_ms)} ms` : "—"}
                       </span>

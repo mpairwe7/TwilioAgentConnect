@@ -65,3 +65,18 @@ def test_high_risk_caller_blocks_high_impact_write() -> None:
     assert not decision.allowed
     assert decision.requires_handoff
     assert decision.code == "ESCALATION_REQUIRED"
+
+
+def test_invalid_dispute_amounts_denied() -> None:
+    engine = GuardrailEngine()
+    engine.record_disclosure_spoken()
+    engine.submit_verification_attempt(True, "dtmf_pin")
+
+    for bad_amount in ("abc", -50, float("nan"), 0, None):
+        decision = engine.authorize_tool(
+            "open_fraud_dispute",
+            RiskTier.WRITE_HIGH_IMPACT,
+            {"amount_usd": bad_amount},
+        )
+        assert not decision.allowed
+        assert decision.code == "POLICY_DENIED"

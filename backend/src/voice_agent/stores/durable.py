@@ -1,7 +1,4 @@
-"""Durable canonical store interfaces plus SQLite (local) and PostgreSQL (prod) adapters."""
-
-from __future__ import annotations
-
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
@@ -10,6 +7,8 @@ from typing import Any, Protocol
 
 import aiosqlite
 import asyncpg
+
+from voice_agent.security.redaction import PIIRedactor
 
 SEED_CUSTOMERS: list[dict[str, Any]] = [
     {
@@ -122,7 +121,9 @@ SEED_MEMORY: list[dict[str, Any]] = [
     },
 ]
 
-_SQLITE_SCHEMA = """
+
+def _build_schema(pk_type: str, float_type: str) -> str:
+    return f"""
 CREATE TABLE IF NOT EXISTS customers (
     customer_id TEXT PRIMARY KEY,
     phone TEXT UNIQUE NOT NULL,
@@ -138,7 +139,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     tx_id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL,
     merchant TEXT NOT NULL,
-    amount_usd REAL NOT NULL,
+    amount_usd {float_type} NOT NULL,
     location TEXT NOT NULL,
     status TEXT NOT NULL,
     occurred_at TEXT NOT NULL
@@ -150,7 +151,7 @@ CREATE TABLE IF NOT EXISTS disputes (
     customer_id TEXT NOT NULL,
     tx_id TEXT,
     merchant TEXT NOT NULL,
-    amount_usd REAL NOT NULL,
+    amount_usd {float_type} NOT NULL,
     status TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -165,15 +166,15 @@ CREATE TABLE IF NOT EXISTS calls (
     stage TEXT NOT NULL,
     status TEXT NOT NULL,
     guardrail_json TEXT NOT NULL,
-    avg_ttft_ms REAL,
-    last_ttft_ms REAL,
+    avg_ttft_ms {float_type},
+    last_ttft_ms {float_type},
     started_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     ended_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS turns (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id {pk_type},
     call_sid TEXT NOT NULL,
     turn_id INTEGER NOT NULL,
     role TEXT NOT NULL,
@@ -186,7 +187,7 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id {pk_type},
     call_sid TEXT NOT NULL,
     event_type TEXT NOT NULL,
     severity TEXT NOT NULL,
@@ -196,7 +197,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 
 CREATE TABLE IF NOT EXISTS wire_frames (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id {pk_type},
     call_sid TEXT NOT NULL,
     direction TEXT NOT NULL,
     frame_type TEXT NOT NULL,
@@ -230,22 +231,133 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     run_id TEXT PRIMARY KEY,
     passed INTEGER NOT NULL,
     total INTEGER NOT NULL,
-    pass_rate REAL NOT NULL,
-    p50_ttft_ms REAL,
-    p95_ttft_ms REAL,
+    pass_rate {float_type} NOT NULL,
+    p50_ttft_ms {float_type},
+    p95_ttft_ms {float_type},
     results_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 """
 
-_POSTGRES_SCHEMA = _SQLITE_SCHEMA.replace(
-    "INTEGER PRIMARY KEY AUTOINCREMENT",
-    "BIGSERIAL PRIMARY KEY",
-).replace("REAL", "DOUBLE PRECISION")
+
+_SQLITE_SCHEMA = _build_schema("INTEGER PRIMARY KEY AUTOINCREMENT", "REAL")
+_POSTGRES_SCHEMA = _build_schema("BIGSERIAL PRIMARY KEY", "DOUBLE PRECISION")
 
 
 def _utcnow_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _map_call_summary(row: Any) -> dict[str, Any]:
+    return {
+        "call_sid": row["call_sid"],
+        "session_id": row["session_id"],
+        "caller_masked": row["caller_masked"],
+        "customer_id": row["customer_id"],
+        "customer_name": row["customer_name"],
+        "stage": row["stage"],
+        "status": row["status"],
+        "guardrail": json.loads(row["guardrail_json"]),
+        "avg_ttft_ms": row["avg_ttft_ms"],
+        "last_ttft_ms": row["last_ttft_ms"],
+        "started_at": row["started_at"],
+        "updated_at": row["updated_at"],
+        "ended_at": row["ended_at"],
+    }
+
+
+def _map_turn(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "turn_id": row["turn_id"],
+        "role": row["role"],
+        "content": row["content"],
+        "interrupted": bool(row["interrupted"]),
+        "utterance_until_interrupt": row["utterance_until_interrupt"],
+        "latency": json.loads(row["latency_json"]) if row["latency_json"] else None,
+        "tool_events": json.loads(row["tool_events_json"]) if row["tool_events_json"] else [],
+        "created_at": row["created_at"],
+    }
+
+
+def _map_audit(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "call_sid": row["call_sid"],
+        "event_type": row["event_type"],
+        "severity": row["severity"],
+        "summary": row["summary"],
+        "metadata": json.loads(row["metadata_json"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _map_frame(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "direction": row["direction"],
+        "frame_type": row["frame_type"],
+        "payload": json.loads(row["payload_json"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _map_memory(row: Any) -> dict[str, Any]:
+    return {
+        "memory_id": row["memory_id"],
+        "customer_id": row["customer_id"],
+        "caller_masked": PIIRedactor.redact_phone(str(row["caller_phone"])),
+        "channel": row["channel"],
+        "summary": row["summary"],
+        "tags": json.loads(row["tags"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _map_handoff(row: Any) -> dict[str, Any]:
+    return {
+        "handoff_id": row["handoff_id"],
+        "call_sid": row["call_sid"],
+        "reason_code": row["reason_code"],
+        "urgency": row["urgency"],
+        "status": row["status"],
+        "claimed_by": row["claimed_by"],
+        "packet": json.loads(row["packet_json"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _map_eval_run(row: Any) -> dict[str, Any]:
+    return {
+        "run_id": row["run_id"],
+        "passed": row["passed"],
+        "total": row["total"],
+        "pass_rate": row["pass_rate"],
+        "p50_ttft_ms": row["p50_ttft_ms"],
+        "p95_ttft_ms": row["p95_ttft_ms"],
+        "results": json.loads(row["results_json"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _new_dispute_record(
+    call_sid: str,
+    customer_id: str,
+    merchant: str,
+    amount_usd: float,
+    tx_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "dispute_id": f"DSP-{uuid.uuid4().hex[:8].upper()}",
+        "call_sid": call_sid,
+        "customer_id": customer_id,
+        "tx_id": tx_id,
+        "merchant": merchant,
+        "amount_usd": amount_usd,
+        "status": "OPEN",
+        "created_at": _utcnow_iso(),
+    }
 
 
 class DurableStore(Protocol):
@@ -330,19 +442,22 @@ class DurableStore(Protocol):
 
 
 class SQLiteDurableStore:
-    """Zero-Docker async SQLite durable store for local dev, tests, and evals."""
-
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._conn_lock = asyncio.Lock()
 
     async def _get_conn(self) -> aiosqlite.Connection:
-        if self._conn is None:
-            if self._db_path != ":memory:":
-                Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-            self._conn = await aiosqlite.connect(self._db_path)
-            self._conn.row_factory = aiosqlite.Row
-        return self._conn
+        if self._conn is not None:
+            return self._conn
+        async with self._conn_lock:
+            if self._conn is None:
+                if self._db_path != ":memory:":
+                    Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+                conn = await aiosqlite.connect(self._db_path)
+                conn.row_factory = aiosqlite.Row
+                self._conn = conn
+            return self._conn
 
     async def init_schema(self) -> None:
         conn = await self._get_conn()
@@ -529,112 +644,54 @@ class SQLiteDurableStore:
             )
         else:
             cursor = await conn.execute("SELECT * FROM calls ORDER BY updated_at DESC")
-        rows = await cursor.fetchall()
-        return [
-            {
-                "call_sid": r["call_sid"],
-                "session_id": r["session_id"],
-                "caller_masked": r["caller_masked"],
-                "customer_id": r["customer_id"],
-                "customer_name": r["customer_name"],
-                "stage": r["stage"],
-                "status": r["status"],
-                "guardrail": json.loads(r["guardrail_json"]),
-                "avg_ttft_ms": r["avg_ttft_ms"],
-                "last_ttft_ms": r["last_ttft_ms"],
-                "started_at": r["started_at"],
-                "updated_at": r["updated_at"],
-                "ended_at": r["ended_at"],
-            }
-            for r in rows
-        ]
+        return [_map_call_summary(r) for r in await cursor.fetchall()]
 
     async def get_call_detail(self, call_sid: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
-        cursor = await conn.execute("SELECT * FROM calls WHERE call_sid = ?", (call_sid,))
-        row = await cursor.fetchone()
+        row = await (
+            await conn.execute("SELECT * FROM calls WHERE call_sid = ?", (call_sid,))
+        ).fetchone()
         if row is None:
             return None
-
-        turns_cur = await conn.execute(
-            "SELECT * FROM turns WHERE call_sid = ? ORDER BY id ASC", (call_sid,)
-        )
-        audit_cur = await conn.execute(
-            "SELECT * FROM audit_events WHERE call_sid = ? ORDER BY id DESC", (call_sid,)
-        )
-        frames_cur = await conn.execute(
-            "SELECT * FROM wire_frames WHERE call_sid = ? ORDER BY id DESC LIMIT 120", (call_sid,)
-        )
-        mem_rows = await self.list_memory(row["caller_phone"])
-        turns = [
-            {
-                "id": t["id"],
-                "turn_id": t["turn_id"],
-                "role": t["role"],
-                "content": t["content"],
-                "interrupted": bool(t["interrupted"]),
-                "utterance_until_interrupt": t["utterance_until_interrupt"],
-                "latency": json.loads(t["latency_json"]) if t["latency_json"] else None,
-                "tool_events": json.loads(t["tool_events_json"]) if t["tool_events_json"] else [],
-                "created_at": t["created_at"],
-            }
-            for t in await turns_cur.fetchall()
-        ]
-        audits = [
-            {
-                "id": a["id"],
-                "call_sid": a["call_sid"],
-                "event_type": a["event_type"],
-                "severity": a["severity"],
-                "summary": a["summary"],
-                "metadata": json.loads(a["metadata_json"]),
-                "created_at": a["created_at"],
-            }
-            for a in await audit_cur.fetchall()
-        ]
-        frames = [
-            {
-                "id": f["id"],
-                "direction": f["direction"],
-                "frame_type": f["frame_type"],
-                "payload": json.loads(f["payload_json"]),
-                "created_at": f["created_at"],
-            }
-            for f in reversed(list(await frames_cur.fetchall()))
-        ]
-        return {
-            "call_sid": row["call_sid"],
-            "session_id": row["session_id"],
-            "caller_masked": row["caller_masked"],
-            "customer_id": row["customer_id"],
-            "customer_name": row["customer_name"],
-            "stage": row["stage"],
-            "status": row["status"],
-            "guardrail": json.loads(row["guardrail_json"]),
-            "avg_ttft_ms": row["avg_ttft_ms"],
-            "last_ttft_ms": row["last_ttft_ms"],
-            "started_at": row["started_at"],
-            "updated_at": row["updated_at"],
-            "ended_at": row["ended_at"],
-            "turns": turns,
-            "audit_events": audits,
-            "wire_frames": frames,
-            "memory_entries": mem_rows,
-        }
+        turns_rows = await (
+            await conn.execute(
+                "SELECT * FROM turns WHERE call_sid = ? ORDER BY id ASC", (call_sid,)
+            )
+        ).fetchall()
+        audit_rows = await (
+            await conn.execute(
+                "SELECT * FROM audit_events WHERE call_sid = ? ORDER BY id DESC", (call_sid,)
+            )
+        ).fetchall()
+        frame_rows = await (
+            await conn.execute(
+                "SELECT * FROM wire_frames WHERE call_sid = ? ORDER BY id DESC LIMIT 120",
+                (call_sid,),
+            )
+        ).fetchall()
+        detail = _map_call_summary(row)
+        detail["turns"] = [_map_turn(t) for t in turns_rows]
+        detail["audit_events"] = [_map_audit(a) for a in audit_rows]
+        detail["wire_frames"] = [_map_frame(f) for f in reversed(list(frame_rows))]
+        detail["memory_entries"] = await self.list_memory(str(row["caller_phone"]))
+        return detail
 
     async def get_customer_by_phone(self, phone: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
-        cursor = await conn.execute("SELECT * FROM customers WHERE phone = ?", (phone,))
-        row = await cursor.fetchone()
+        row = await (
+            await conn.execute("SELECT * FROM customers WHERE phone = ?", (phone,))
+        ).fetchone()
         return dict(row) if row is not None else None
 
     async def list_transactions(self, customer_id: str) -> list[dict[str, Any]]:
         conn = await self._get_conn()
-        cursor = await conn.execute(
-            "SELECT * FROM transactions WHERE customer_id = ? ORDER BY occurred_at DESC",
-            (customer_id,),
-        )
-        return [dict(r) for r in await cursor.fetchall()]
+        rows = await (
+            await conn.execute(
+                "SELECT * FROM transactions WHERE customer_id = ? ORDER BY occurred_at DESC",
+                (customer_id,),
+            )
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     async def freeze_card(self, customer_id: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
@@ -643,11 +700,12 @@ class SQLiteDurableStore:
             (customer_id,),
         )
         await conn.commit()
-        cursor = await conn.execute(
-            "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = ?",
-            (customer_id,),
-        )
-        row = await cursor.fetchone()
+        row = await (
+            await conn.execute(
+                "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = ?",
+                (customer_id,),
+            )
+        ).fetchone()
         return dict(row) if row is not None else None
 
     async def create_dispute(
@@ -659,16 +717,7 @@ class SQLiteDurableStore:
         tx_id: str | None = None,
     ) -> dict[str, Any]:
         conn = await self._get_conn()
-        dispute = {
-            "dispute_id": f"DSP-{uuid.uuid4().hex[:8].upper()}",
-            "call_sid": call_sid,
-            "customer_id": customer_id,
-            "tx_id": tx_id,
-            "merchant": merchant,
-            "amount_usd": amount_usd,
-            "status": "OPEN",
-            "created_at": _utcnow_iso(),
-        }
+        dispute = _new_dispute_record(call_sid, customer_id, merchant, amount_usd, tx_id)
         await conn.execute(
             """
             INSERT INTO disputes
@@ -691,22 +740,13 @@ class SQLiteDurableStore:
 
     async def list_memory(self, caller_phone: str) -> list[dict[str, Any]]:
         conn = await self._get_conn()
-        cursor = await conn.execute(
-            "SELECT * FROM memory_entries WHERE caller_phone = ? ORDER BY created_at DESC LIMIT 25",
-            (caller_phone,),
-        )
-        return [
-            {
-                "memory_id": r["memory_id"],
-                "customer_id": r["customer_id"],
-                "caller_phone": r["caller_phone"],
-                "channel": r["channel"],
-                "summary": r["summary"],
-                "tags": json.loads(r["tags"]),
-                "created_at": r["created_at"],
-            }
-            for r in await cursor.fetchall()
-        ]
+        rows = await (
+            await conn.execute(
+                "SELECT * FROM memory_entries WHERE caller_phone = ? ORDER BY created_at DESC LIMIT 25",
+                (caller_phone,),
+            )
+        ).fetchall()
+        return [_map_memory(r) for r in rows]
 
     async def append_memory(
         self,
@@ -718,15 +758,9 @@ class SQLiteDurableStore:
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
         conn = await self._get_conn()
-        entry = {
-            "memory_id": f"mem_{uuid.uuid4().hex[:10]}",
-            "customer_id": customer_id,
-            "caller_phone": caller_phone,
-            "channel": channel,
-            "summary": summary,
-            "tags": tags or [],
-            "created_at": _utcnow_iso(),
-        }
+        memory_id = f"mem_{uuid.uuid4().hex[:10]}"
+        created_at = _utcnow_iso()
+        tag_list = tags or []
         await conn.execute(
             """
             INSERT INTO memory_entries
@@ -734,17 +768,25 @@ class SQLiteDurableStore:
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                entry["memory_id"],
-                entry["customer_id"],
-                entry["caller_phone"],
-                entry["channel"],
-                entry["summary"],
-                json.dumps(entry["tags"]),
-                entry["created_at"],
+                memory_id,
+                customer_id,
+                caller_phone,
+                channel,
+                summary,
+                json.dumps(tag_list),
+                created_at,
             ),
         )
         await conn.commit()
-        return entry
+        return {
+            "memory_id": memory_id,
+            "customer_id": customer_id,
+            "caller_masked": PIIRedactor.redact_phone(caller_phone),
+            "channel": channel,
+            "summary": summary,
+            "tags": tag_list,
+            "created_at": created_at,
+        }
 
     async def save_handoff(self, handoff: dict[str, Any]) -> None:
         conn = await self._get_conn()
@@ -791,39 +833,17 @@ class SQLiteDurableStore:
                 (status, now, handoff_id),
             )
         await conn.commit()
-        cursor = await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
-        row = await cursor.fetchone()
-        if row is None:
-            return None
-        return {
-            "handoff_id": row["handoff_id"],
-            "call_sid": row["call_sid"],
-            "reason_code": row["reason_code"],
-            "urgency": row["urgency"],
-            "status": row["status"],
-            "claimed_by": row["claimed_by"],
-            "packet": json.loads(row["packet_json"]),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
+        row = await (
+            await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
+        ).fetchone()
+        return _map_handoff(row) if row is not None else None
 
     async def list_handoffs(self) -> list[dict[str, Any]]:
         conn = await self._get_conn()
-        cursor = await conn.execute("SELECT * FROM handoffs ORDER BY created_at DESC")
-        return [
-            {
-                "handoff_id": r["handoff_id"],
-                "call_sid": r["call_sid"],
-                "reason_code": r["reason_code"],
-                "urgency": r["urgency"],
-                "status": r["status"],
-                "claimed_by": r["claimed_by"],
-                "packet": json.loads(r["packet_json"]),
-                "created_at": r["created_at"],
-                "updated_at": r["updated_at"],
-            }
-            for r in await cursor.fetchall()
-        ]
+        rows = await (
+            await conn.execute("SELECT * FROM handoffs ORDER BY created_at DESC")
+        ).fetchall()
+        return [_map_handoff(r) for r in rows]
 
     async def save_eval_run(self, eval_run: dict[str, Any]) -> None:
         conn = await self._get_conn()
@@ -848,22 +868,10 @@ class SQLiteDurableStore:
 
     async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         conn = await self._get_conn()
-        cursor = await conn.execute(
-            "SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT ?", (limit,)
-        )
-        return [
-            {
-                "run_id": r["run_id"],
-                "passed": r["passed"],
-                "total": r["total"],
-                "pass_rate": r["pass_rate"],
-                "p50_ttft_ms": r["p50_ttft_ms"],
-                "p95_ttft_ms": r["p95_ttft_ms"],
-                "results": json.loads(r["results_json"]),
-                "created_at": r["created_at"],
-            }
-            for r in await cursor.fetchall()
-        ]
+        rows = await (
+            await conn.execute("SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT ?", (limit,))
+        ).fetchall()
+        return [_map_eval_run(r) for r in rows]
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -872,8 +880,6 @@ class SQLiteDurableStore:
 
 
 class PostgresDurableStore:
-    """Production PostgreSQL (asyncpg) durable store with parity schema."""
-
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
         self._pool: asyncpg.Pool | None = None
@@ -1071,24 +1077,7 @@ class PostgresDurableStore:
                 )
             else:
                 rows = await conn.fetch("SELECT * FROM calls ORDER BY updated_at DESC")
-        return [
-            {
-                "call_sid": r["call_sid"],
-                "session_id": r["session_id"],
-                "caller_masked": r["caller_masked"],
-                "customer_id": r["customer_id"],
-                "customer_name": r["customer_name"],
-                "stage": r["stage"],
-                "status": r["status"],
-                "guardrail": json.loads(r["guardrail_json"]),
-                "avg_ttft_ms": r["avg_ttft_ms"],
-                "last_ttft_ms": r["last_ttft_ms"],
-                "started_at": r["started_at"],
-                "updated_at": r["updated_at"],
-                "ended_at": r["ended_at"],
-            }
-            for r in rows
-        ]
+        return [_map_call_summary(r) for r in rows]
 
     async def get_call_detail(self, call_sid: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
@@ -1106,61 +1095,12 @@ class PostgresDurableStore:
                 "SELECT * FROM wire_frames WHERE call_sid = $1 ORDER BY id DESC LIMIT 120",
                 call_sid,
             )
-        mem_rows = await self.list_memory(row["caller_phone"])
-        return {
-            "call_sid": row["call_sid"],
-            "session_id": row["session_id"],
-            "caller_masked": row["caller_masked"],
-            "customer_id": row["customer_id"],
-            "customer_name": row["customer_name"],
-            "stage": row["stage"],
-            "status": row["status"],
-            "guardrail": json.loads(row["guardrail_json"]),
-            "avg_ttft_ms": row["avg_ttft_ms"],
-            "last_ttft_ms": row["last_ttft_ms"],
-            "started_at": row["started_at"],
-            "updated_at": row["updated_at"],
-            "ended_at": row["ended_at"],
-            "turns": [
-                {
-                    "id": t["id"],
-                    "turn_id": t["turn_id"],
-                    "role": t["role"],
-                    "content": t["content"],
-                    "interrupted": bool(t["interrupted"]),
-                    "utterance_until_interrupt": t["utterance_until_interrupt"],
-                    "latency": json.loads(t["latency_json"]) if t["latency_json"] else None,
-                    "tool_events": json.loads(t["tool_events_json"])
-                    if t["tool_events_json"]
-                    else [],
-                    "created_at": t["created_at"],
-                }
-                for t in turns_rows
-            ],
-            "audit_events": [
-                {
-                    "id": a["id"],
-                    "call_sid": a["call_sid"],
-                    "event_type": a["event_type"],
-                    "severity": a["severity"],
-                    "summary": a["summary"],
-                    "metadata": json.loads(a["metadata_json"]),
-                    "created_at": a["created_at"],
-                }
-                for a in audit_rows
-            ],
-            "wire_frames": [
-                {
-                    "id": f["id"],
-                    "direction": f["direction"],
-                    "frame_type": f["frame_type"],
-                    "payload": json.loads(f["payload_json"]),
-                    "created_at": f["created_at"],
-                }
-                for f in reversed(frame_rows)
-            ],
-            "memory_entries": mem_rows,
-        }
+        detail = _map_call_summary(row)
+        detail["turns"] = [_map_turn(t) for t in turns_rows]
+        detail["audit_events"] = [_map_audit(a) for a in audit_rows]
+        detail["wire_frames"] = [_map_frame(f) for f in reversed(list(frame_rows))]
+        detail["memory_entries"] = await self.list_memory(str(row["caller_phone"]))
+        return detail
 
     async def get_customer_by_phone(self, phone: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
@@ -1199,16 +1139,7 @@ class PostgresDurableStore:
         tx_id: str | None = None,
     ) -> dict[str, Any]:
         pool = await self._get_pool()
-        dispute = {
-            "dispute_id": f"DSP-{uuid.uuid4().hex[:8].upper()}",
-            "call_sid": call_sid,
-            "customer_id": customer_id,
-            "tx_id": tx_id,
-            "merchant": merchant,
-            "amount_usd": amount_usd,
-            "status": "OPEN",
-            "created_at": _utcnow_iso(),
-        }
+        dispute = _new_dispute_record(call_sid, customer_id, merchant, amount_usd, tx_id)
         async with pool.acquire() as conn:
             await conn.execute(
                 """
@@ -1234,18 +1165,7 @@ class PostgresDurableStore:
                 "SELECT * FROM memory_entries WHERE caller_phone = $1 ORDER BY created_at DESC LIMIT 25",
                 caller_phone,
             )
-        return [
-            {
-                "memory_id": r["memory_id"],
-                "customer_id": r["customer_id"],
-                "caller_phone": r["caller_phone"],
-                "channel": r["channel"],
-                "summary": r["summary"],
-                "tags": json.loads(r["tags"]),
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        return [_map_memory(r) for r in rows]
 
     async def append_memory(
         self,
@@ -1257,15 +1177,9 @@ class PostgresDurableStore:
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
         pool = await self._get_pool()
-        entry = {
-            "memory_id": f"mem_{uuid.uuid4().hex[:10]}",
-            "customer_id": customer_id,
-            "caller_phone": caller_phone,
-            "channel": channel,
-            "summary": summary,
-            "tags": tags or [],
-            "created_at": _utcnow_iso(),
-        }
+        memory_id = f"mem_{uuid.uuid4().hex[:10]}"
+        created_at = _utcnow_iso()
+        tag_list = tags or []
         async with pool.acquire() as conn:
             await conn.execute(
                 """
@@ -1273,15 +1187,23 @@ class PostgresDurableStore:
                 (memory_id, customer_id, caller_phone, channel, summary, tags, created_at)
                 VALUES ($1,$2,$3,$4,$5,$6,$7)
                 """,
-                entry["memory_id"],
-                entry["customer_id"],
-                entry["caller_phone"],
-                entry["channel"],
-                entry["summary"],
-                json.dumps(entry["tags"]),
-                entry["created_at"],
+                memory_id,
+                customer_id,
+                caller_phone,
+                channel,
+                summary,
+                json.dumps(tag_list),
+                created_at,
             )
-        return entry
+        return {
+            "memory_id": memory_id,
+            "customer_id": customer_id,
+            "caller_masked": PIIRedactor.redact_phone(caller_phone),
+            "channel": channel,
+            "summary": summary,
+            "tags": tag_list,
+            "created_at": created_at,
+        }
 
     async def save_handoff(self, handoff: dict[str, Any]) -> None:
         pool = await self._get_pool()
@@ -1330,38 +1252,13 @@ class PostgresDurableStore:
                     handoff_id,
                 )
             row = await conn.fetchrow("SELECT * FROM handoffs WHERE handoff_id = $1", handoff_id)
-        if row is None:
-            return None
-        return {
-            "handoff_id": row["handoff_id"],
-            "call_sid": row["call_sid"],
-            "reason_code": row["reason_code"],
-            "urgency": row["urgency"],
-            "status": row["status"],
-            "claimed_by": row["claimed_by"],
-            "packet": json.loads(row["packet_json"]),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
+        return _map_handoff(row) if row is not None else None
 
     async def list_handoffs(self) -> list[dict[str, Any]]:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch("SELECT * FROM handoffs ORDER BY created_at DESC")
-        return [
-            {
-                "handoff_id": r["handoff_id"],
-                "call_sid": r["call_sid"],
-                "reason_code": r["reason_code"],
-                "urgency": r["urgency"],
-                "status": r["status"],
-                "claimed_by": r["claimed_by"],
-                "packet": json.loads(r["packet_json"]),
-                "created_at": r["created_at"],
-                "updated_at": r["updated_at"],
-            }
-            for r in rows
-        ]
+        return [_map_handoff(r) for r in rows]
 
     async def save_eval_run(self, eval_run: dict[str, Any]) -> None:
         pool = await self._get_pool()
@@ -1388,19 +1285,7 @@ class PostgresDurableStore:
             rows = await conn.fetch(
                 "SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT $1", limit
             )
-        return [
-            {
-                "run_id": r["run_id"],
-                "passed": r["passed"],
-                "total": r["total"],
-                "pass_rate": r["pass_rate"],
-                "p50_ttft_ms": r["p50_ttft_ms"],
-                "p95_ttft_ms": r["p95_ttft_ms"],
-                "results": json.loads(r["results_json"]),
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        return [_map_eval_run(r) for r in rows]
 
     async def close(self) -> None:
         if self._pool is not None:

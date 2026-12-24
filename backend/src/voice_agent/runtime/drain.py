@@ -1,17 +1,13 @@
-"""Graceful container drain coordinator for active WebSocket calls."""
-
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Awaitable, Callable
 
+HandoffHandler = Callable[[str], Awaitable[None]]
+
 
 class DrainController:
-    """Flips readiness to 503 during deploy drain while letting active calls finish or hand off."""
-
     def __init__(self) -> None:
         self._draining = False
-        self._active_handlers: dict[str, Callable[[], Awaitable[None]]] = {}
+        self._active_handlers: dict[str, HandoffHandler] = {}
         self._idle_event = asyncio.Event()
         self._idle_event.set()
 
@@ -27,7 +23,7 @@ class DrainController:
     def active_call_sids(self) -> list[str]:
         return sorted(self._active_handlers.keys())
 
-    def register(self, call_sid: str, force_handoff: Callable[[], Awaitable[None]]) -> None:
+    def register(self, call_sid: str, force_handoff: HandoffHandler) -> None:
         self._active_handlers[call_sid] = force_handoff
         self._idle_event.clear()
 
@@ -42,11 +38,13 @@ class DrainController:
     def cancel_drain(self) -> None:
         self._draining = False
 
-    async def trigger_handoff(self, call_sid: str) -> bool:
+    async def trigger_handoff(
+        self, call_sid: str, reason_code: str = "supervisor_takeover"
+    ) -> bool:
         handler = self._active_handlers.get(call_sid)
         if handler is None:
             return False
-        await handler()
+        await handler(reason_code)
         return True
 
     async def wait_or_handoff(self, timeout_seconds: float) -> int:
@@ -59,6 +57,8 @@ class DrainController:
             return 0
         except TimeoutError:
             handlers = list(self._active_handlers.values())
-            for handler in handlers:
-                await handler()
+            await asyncio.gather(
+                *(handler("drain_deadline") for handler in handlers),
+                return_exceptions=True,
+            )
             return len(handlers)

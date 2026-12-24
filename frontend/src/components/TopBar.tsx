@@ -119,7 +119,7 @@ export function TopBar({
             color: "var(--text-secondary)",
           }}
         >
-          <span>TAC {status?.tac_sdk_version ?? "2.8.0"}</span>
+          <span>TAC {status?.tac_sdk_version ?? "—"}</span>
           <span aria-hidden="true">·</span>
           <span>{status?.tac_mode === "live_tac" ? "Live" : "Simulator"}</span>
         </span>

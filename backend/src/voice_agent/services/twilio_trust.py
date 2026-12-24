@@ -1,14 +1,14 @@
-"""Twilio Lookup v2 & Verify v2 caller trust adapter with deterministic local mode."""
-
-from __future__ import annotations
-
+import hmac
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
+import structlog
 
 from voice_agent.config import Settings
 
+logger = structlog.get_logger(__name__)
 HIGH_RISK_DEMO_NUMBERS = {"+15550199999"}
 
 
@@ -22,8 +22,6 @@ class CallerRiskAssessment:
 
 
 class CallerTrustService:
-    """Evaluates caller carrier risk and validates keypad PIN / OTP codes."""
-
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
@@ -31,10 +29,11 @@ class CallerTrustService:
         self, phone: str, customer: dict[str, Any] | None = None
     ) -> CallerRiskAssessment:
         if self._settings.twilio_configured and self._settings.app_env != "local":
+            encoded_phone = quote(phone, safe="")
             try:
                 async with httpx.AsyncClient(timeout=0.6) as client:
                     resp = await client.get(
-                        f"https://lookups.twilio.com/v2/PhoneNumbers/{phone}",
+                        f"https://lookups.twilio.com/v2/PhoneNumbers/{encoded_phone}",
                         params={"Fields": "line_type_intelligence,sim_swap"},
                         auth=(self._settings.twilio_account_sid, self._settings.twilio_auth_token),
                     )
@@ -50,8 +49,15 @@ class CallerTrustService:
                         risk_score=score,
                         source="twilio_lookup_v2",
                     )
-            except Exception:
-                pass
+            except httpx.HTTPError as exc:
+                logger.warning("twilio_lookup_failed", error=str(exc))
+                return CallerRiskAssessment(
+                    phone=phone,
+                    line_type="unknown",
+                    sim_swap_risk="UNKNOWN",
+                    risk_score=85,
+                    source="lookup_error_fallback",
+                )
 
         if phone in HIGH_RISK_DEMO_NUMBERS or (
             customer and customer.get("risk_tier") == "ELEVATED"
@@ -97,13 +103,29 @@ class CallerTrustService:
                     resp.raise_for_status()
                     approved = resp.json().get("status") == "approved"
                     return approved, "twilio_verify_otp"
-            except Exception:
-                return False, "twilio_verify_otp"
+            except httpx.HTTPError as exc:
+                logger.warning("twilio_verify_unavailable", error=str(exc))
+                return False, "twilio_verify_unavailable"
 
-        expected_pin = str(customer["pin"]) if customer else "4821"
-        expected_otp = str(customer["otp"]) if customer else "123456"
-        if cleaned == expected_pin:
+        if customer is None:
+            if self._settings.app_env != "local":
+                return False, "missing_customer_profile"
+            return (
+                (
+                    hmac.compare_digest(cleaned, "4821"),
+                    "dtmf_pin",
+                )
+                if len(cleaned) == 4
+                else (
+                    hmac.compare_digest(cleaned, "123456"),
+                    "otp_code",
+                )
+            )
+
+        expected_pin = str(customer["pin"])
+        expected_otp = str(customer["otp"])
+        if hmac.compare_digest(cleaned, expected_pin):
             return True, "dtmf_pin"
-        if cleaned == expected_otp:
+        if hmac.compare_digest(cleaned, expected_otp):
             return True, "otp_code"
         return False, "dtmf_pin"

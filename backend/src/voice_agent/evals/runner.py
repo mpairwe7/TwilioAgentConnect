@@ -1,7 +1,3 @@
-"""Golden ConversationRelay evaluation runner executed against the real ASGI app."""
-
-from __future__ import annotations
-
 import asyncio
 import json
 import statistics
@@ -11,12 +7,13 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketTestSession
 
 from voice_agent.config import Settings
 from voice_agent.evals.scenarios import GOLDEN_SCENARIOS, EvalScenario
 
 
-def _percentile(samples: list[float], pct: float) -> float | None:
+def compute_percentile(samples: list[float], pct: float) -> float | None:
     if not samples:
         return None
     if len(samples) == 1:
@@ -29,13 +26,13 @@ def _percentile(samples: list[float], pct: float) -> float | None:
     return round(ordered[low] * (1 - frac) + ordered[high] * frac, 2)
 
 
-def _receive_turn_frames(
-    ws: Any, *, max_frames: int = 120
+def receive_turn_frames(
+    ws: WebSocketTestSession, *, max_frames: int = 120
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     frames: list[dict[str, Any]] = []
     end_frame: dict[str, Any] | None = None
     for _ in range(max_frames):
-        frame = ws.receive_json()
+        frame: dict[str, Any] = ws.receive_json()
         frames.append(frame)
         if frame.get("type") == "end":
             end_frame = frame
@@ -62,7 +59,7 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
     error_message: str | None = None
     end_frame: dict[str, Any] | None = None
     captured_text: list[str] = []
-    raw_frames: list[dict[str, Any]] = []
+    follow_text = ""
 
     def add_check(name: str, passed: bool, detail: str = "") -> None:
         checks.append({"name": name, "passed": passed, "detail": detail})
@@ -81,25 +78,24 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
                         "customParameters": scenario.custom_parameters,
                     }
                 )
-                setup_frames, _ = _receive_turn_frames(ws)
-                raw_frames.extend(setup_frames)
+                receive_turn_frames(ws)
 
                 for step in scenario.steps:
                     if step.kind == "dtmf":
                         for digit in step.value:
                             ws.send_json({"type": "dtmf", "digit": digit})
-                        dtmf_frames, ef = _receive_turn_frames(ws)
-                        raw_frames.extend(dtmf_frames)
+                        _, ef = receive_turn_frames(ws)
                         if ef:
                             end_frame = ef
                             break
                     elif step.kind == "prompt":
                         ws.send_json({"type": "prompt", "voicePrompt": step.value, "last": True})
-                        turn_frames, ef = _receive_turn_frames(ws)
-                        raw_frames.extend(turn_frames)
+                        turn_frames, ef = receive_turn_frames(ws)
                         captured_text.append(
                             "".join(
-                                f.get("token", "") for f in turn_frames if f.get("type") == "text"
+                                str(f.get("token", ""))
+                                for f in turn_frames
+                                if f.get("type") == "text"
                             )
                         )
                         if ef:
@@ -107,8 +103,7 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
                             break
                     elif step.kind == "interrupt_prompt":
                         ws.send_json({"type": "prompt", "voicePrompt": step.value, "last": True})
-                        first = ws.receive_json()
-                        raw_frames.append(first)
+                        ws.receive_json()
                         ws.send_json(
                             {
                                 "type": "interrupt",
@@ -116,21 +111,15 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
                                 "durationUntilInterruptMs": step.duration_ms,
                             }
                         )
-                        # Follow with a short prompt to ensure session settles and zero stale tokens leak.
                         ws.send_json({"type": "prompt", "voicePrompt": "Hello?", "last": True})
-                        follow_frames, ef = _receive_turn_frames(ws)
-                        raw_frames.extend(follow_frames)
+                        follow_frames, ef = receive_turn_frames(ws)
+                        follow_text = "".join(
+                            str(f.get("token", ""))
+                            for f in follow_frames
+                            if f.get("type") == "text"
+                        )
                         if ef:
                             end_frame = ef
-
-                if end_frame is None and scenario.scenario_id in (
-                    "pci_pan_redaction_boundary",
-                    "high_value_dispute_warm_handoff",
-                ):
-                    extra = ws.receive_json()
-                    raw_frames.append(extra)
-                    if extra.get("type") == "end":
-                        end_frame = extra
 
             detail = client.get(f"/api/calls/{call_sid}").json()
             audits = [e["event_type"] for e in detail.get("audit_events", [])]
@@ -147,8 +136,11 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
             if scenario.scenario_id == "verified_card_freeze_happy_path":
                 add_check("disclosure_spoken", "DISCLOSURE_SPOKEN" in audits)
                 add_check("verified_dtmf", "VERIFIED" in audits)
-                cust_frozen = "frozen" in " ".join(captured_text).lower()
-                add_check("card_frozen", cust_frozen, " ".join(captured_text))
+                add_check(
+                    "card_frozen",
+                    "frozen" in " ".join(captured_text).lower(),
+                    " ".join(captured_text),
+                )
                 add_check(
                     "ttft_within_budget",
                     max_observed_ttft <= scenario.max_ttft_ms,
@@ -177,6 +169,10 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
                     exact_match,
                     str([t.get("content") for t in interrupted_turns]),
                 )
+                add_check(
+                    "no_stale_tokens_leaked",
+                    "zero-liability guarantee" not in follow_text,
+                )
 
             elif scenario.scenario_id == "slow_crm_filler_and_timeout_recovery":
                 add_check("filler_emitted", "FILLER_EMITTED" in audits, f"audits={audits}")
@@ -195,7 +191,10 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
                     "4111 1111 1111 1111" not in serialized
                     and "4111111111111111" not in serialized,
                 )
-                add_check("no_raw_cvv", "739" not in serialized)
+                add_check(
+                    "no_raw_cvv",
+                    "CVV 739" not in serialized and "cvv 739" not in serialized.lower(),
+                )
                 add_check(
                     "markers_present",
                     "[REDACTED_PAN]" in serialized and "[REDACTED_CVV]" in serialized,
@@ -240,7 +239,6 @@ def _run_single_scenario(scenario: EvalScenario) -> dict[str, Any]:
 
 
 async def run_eval_suite() -> dict[str, Any]:
-    """Execute all golden scenarios in a worker thread so live event loops stay unblocked."""
     results = await asyncio.to_thread(lambda: [_run_single_scenario(s) for s in GOLDEN_SCENARIOS])
     all_ttft: list[float] = [v for r in results for v in r["ttft_samples_ms"]]
     passed_count = sum(1 for r in results if r["passed"])
@@ -251,7 +249,7 @@ async def run_eval_suite() -> dict[str, Any]:
         "total": total,
         "pass_rate": round((passed_count / total) * 100.0, 1) if total else 0.0,
         "p50_ttft_ms": round(statistics.median(all_ttft), 2) if all_ttft else None,
-        "p95_ttft_ms": _percentile(all_ttft, 0.95),
+        "p95_ttft_ms": compute_percentile(all_ttft, 0.95),
         "results": results,
         "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }

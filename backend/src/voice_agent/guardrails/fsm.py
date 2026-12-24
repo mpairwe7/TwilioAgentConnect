@@ -1,7 +1,4 @@
-"""Deterministic guardrail FSM and tool authority enforcement."""
-
-from __future__ import annotations
-
+import math
 from enum import StrEnum
 from typing import Any
 
@@ -57,8 +54,6 @@ class PolicyDecision(BaseModel):
 
 
 class GuardrailEngine:
-    """Server-owned finite-state machine that keeps authority out of the LLM."""
-
     def __init__(self, state: GuardrailState | None = None) -> None:
         self.state = state or GuardrailState()
         self._sync_locks()
@@ -178,7 +173,17 @@ class GuardrailEngine:
             )
 
         if tool_name == "open_fraud_dispute":
-            amount = float(payload.get("amount_usd", 0) or 0)
+            raw_amount = payload.get("amount_usd")
+            try:
+                amount = float(raw_amount) if raw_amount is not None else -1.0
+            except (TypeError, ValueError):
+                amount = -1.0
+            if not math.isfinite(amount) or amount <= 0:
+                return PolicyDecision(
+                    allowed=False,
+                    code="POLICY_DENIED",
+                    reason="Dispute amount must be a positive finite dollar value.",
+                )
             if amount > HIGH_VALUE_DISPUTE_THRESHOLD_USD:
                 self.request_handoff(
                     reason_code="high_value_dispute",

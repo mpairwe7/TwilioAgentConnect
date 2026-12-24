@@ -6,6 +6,10 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 5.75"
     }
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.6"
+    }
   }
 }
 
@@ -15,6 +19,12 @@ provider "aws" {
 
 data "aws_availability_zones" "available" {
   state = "available"
+}
+
+data "archive_file" "failover_lambda" {
+  type        = "zip"
+  source_file = "${path.module}/lambda_failover.py"
+  output_path = "${path.module}/lambda_failover.zip"
 }
 
 locals {
@@ -67,6 +77,33 @@ resource "aws_route_table_association" "public" {
   count          = length(aws_subnet.public)
   subnet_id      = aws_subnet.public[count.index].id
   route_table_id = aws_route_table.public.id
+}
+
+resource "aws_eip" "nat" {
+  domain = "vpc"
+  tags   = local.tags
+}
+
+resource "aws_nat_gateway" "nat" {
+  allocation_id = aws_eip.nat.id
+  subnet_id     = aws_subnet.public[0].id
+  depends_on    = [aws_internet_gateway.igw]
+  tags          = local.tags
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.main.id
+  route {
+    cidr_block     = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.nat.id
+  }
+  tags = local.tags
+}
+
+resource "aws_route_table_association" "private" {
+  count          = length(aws_subnet.private)
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private.id
 }
 
 resource "aws_security_group" "alb" {
@@ -132,7 +169,6 @@ resource "aws_security_group" "data" {
   tags = local.tags
 }
 
-# Long idle timeout (3600s) is mandatory so ConversationRelay WebSockets stay open for full calls.
 resource "aws_lb" "voice" {
   name               = "${var.project_name}-alb"
   internal           = false
@@ -161,6 +197,19 @@ resource "aws_lb_target_group" "runtime" {
   }
 
   tags = local.tags
+}
+
+resource "aws_lb_listener" "https" {
+  load_balancer_arn = aws_lb.voice.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.acm_certificate_arn
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.runtime.arn
+  }
 }
 
 resource "aws_elasticache_subnet_group" "valkey" {
@@ -215,6 +264,16 @@ resource "aws_secretsmanager_secret" "llm_api_key" {
   tags = local.tags
 }
 
+resource "aws_secretsmanager_secret" "database_url" {
+  name = "${var.project_name}/database-url"
+  tags = local.tags
+}
+
+resource "aws_secretsmanager_secret_version" "database_url" {
+  secret_id     = aws_secretsmanager_secret.database_url.id
+  secret_string = "postgresql://aegis:${urlencode(var.db_password)}@${aws_db_instance.postgres.endpoint}/aegis_voice"
+}
+
 resource "aws_ecs_cluster" "main" {
   name = "${var.project_name}-cluster"
   setting {
@@ -241,6 +300,23 @@ resource "aws_iam_role_policy_attachment" "task_execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
+resource "aws_iam_role_policy" "task_execution_secrets" {
+  name = "${var.project_name}-read-secrets"
+  role = aws_iam_role.task_execution.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["secretsmanager:GetSecretValue"]
+      Resource = [
+        aws_secretsmanager_secret.twilio_auth.arn,
+        aws_secretsmanager_secret.llm_api_key.arn,
+        aws_secretsmanager_secret.database_url.arn,
+      ]
+    }]
+  })
+}
+
 resource "aws_ecs_task_definition" "runtime" {
   family                   = "${var.project_name}-runtime"
   requires_compatibilities = ["FARGATE"]
@@ -250,9 +326,9 @@ resource "aws_ecs_task_definition" "runtime" {
   execution_role_arn       = aws_iam_role.task_execution.arn
 
   container_definitions = jsonencode([{
-    name      = "voice-runtime"
-    image     = var.container_image
-    essential = true
+    name        = "voice-runtime"
+    image       = var.container_image
+    essential   = true
     stopTimeout = 120
     portMappings = [{
       containerPort = 8000
@@ -261,14 +337,17 @@ resource "aws_ecs_task_definition" "runtime" {
     environment = [
       { name = "APP_ENV", value = "production" },
       { name = "REGION", value = "us1" },
+      { name = "TWILIO_ACCOUNT_SID", value = var.twilio_account_sid },
       { name = "TWILIO_VALIDATE_SIGNATURE", value = "true" },
       { name = "TWILIO_PUBLIC_DOMAIN", value = var.twilio_public_domain },
-      { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.valkey.primary_endpoint_address}:6379/0" },
-      { name = "DATABASE_URL", value = "postgresql://aegis@${aws_db_instance.postgres.endpoint}/aegis_voice" }
+      { name = "ALLOWED_ORIGINS", value = var.allowed_origins },
+      { name = "LLM_PROVIDER", value = var.llm_provider },
+      { name = "REDIS_URL", value = "rediss://${aws_elasticache_replication_group.valkey.primary_endpoint_address}:6379/0" }
     ]
     secrets = [
       { name = "TWILIO_AUTH_TOKEN", valueFrom = aws_secretsmanager_secret.twilio_auth.arn },
-      { name = "GEMINI_API_KEY", valueFrom = aws_secretsmanager_secret.llm_api_key.arn }
+      { name = "GEMINI_API_KEY", valueFrom = aws_secretsmanager_secret.llm_api_key.arn },
+      { name = "DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn }
     ]
   }])
 }
@@ -294,7 +373,8 @@ resource "aws_ecs_service" "runtime" {
     container_port   = 8000
   }
 
-  tags = local.tags
+  depends_on = [aws_lb_listener.https]
+  tags       = local.tags
 }
 
 resource "aws_appautoscaling_target" "ecs" {
@@ -340,12 +420,18 @@ resource "aws_iam_role" "failover_lambda" {
   })
 }
 
+resource "aws_iam_role_policy_attachment" "failover_lambda_logs" {
+  role       = aws_iam_role.failover_lambda.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
 resource "aws_lambda_function" "twiml_failover" {
-  function_name = "${var.project_name}-twiml-failover"
-  role          = aws_iam_role.failover_lambda.arn
-  runtime       = "python3.13"
-  handler       = "handler.lambda_handler"
-  filename      = "${path.module}/lambda_failover.zip"
-  timeout       = 5
-  tags          = local.tags
+  function_name    = "${var.project_name}-twiml-failover"
+  role             = aws_iam_role.failover_lambda.arn
+  runtime          = "python3.13"
+  handler          = "lambda_failover.lambda_handler"
+  filename         = data.archive_file.failover_lambda.output_path
+  source_code_hash = data.archive_file.failover_lambda.output_base64sha256
+  timeout          = 5
+  tags             = local.tags
 }

@@ -1,7 +1,3 @@
-"""Official Twilio Agent Connect (TAC 2.8+) bridge and ConversationRelay TwiML generator."""
-
-from __future__ import annotations
-
 from dataclasses import dataclass
 from importlib.metadata import version as pkg_version
 from typing import Any
@@ -26,8 +22,6 @@ class TACStatus:
 
 
 class TACIntegration:
-    """Wraps official twilio-agent-connect SDK while supporting zero-key local execution."""
-
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self.sdk_version = pkg_version("twilio-agent-connect")

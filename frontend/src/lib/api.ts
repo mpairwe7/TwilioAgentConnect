@@ -45,20 +45,21 @@ export const api = {
         : "";
     return fetchJson<{ calls: CallSummary[] }>(`/api/calls${qs}`);
   },
-  getCallDetail: (callSid: string) => fetchJson<CallDetail>(`/api/calls/${callSid}`),
+  getCallDetail: (callSid: string) =>
+    fetchJson<CallDetail>(`/api/calls/${encodeURIComponent(callSid)}`),
   forceHandoff: (callSid: string) =>
     fetchJson<{ call_sid: string; handoff_triggered: boolean }>(
-      `/api/calls/${callSid}/force-handoff`,
+      `/api/calls/${encodeURIComponent(callSid)}/force-handoff`,
       { method: "POST" },
     ),
   listHandoffs: () => fetchJson<{ handoffs: HandoffRecord[] }>("/api/handoffs"),
   claimHandoff: (handoffId: string, supervisorName: string) =>
-    fetchJson<HandoffRecord>(`/api/handoffs/${handoffId}/claim`, {
+    fetchJson<HandoffRecord>(`/api/handoffs/${encodeURIComponent(handoffId)}/claim`, {
       method: "POST",
       body: JSON.stringify({ supervisor_name: supervisorName }),
     }),
   resolveHandoff: (handoffId: string) =>
-    fetchJson<HandoffRecord>(`/api/handoffs/${handoffId}/resolve`, {
+    fetchJson<HandoffRecord>(`/api/handoffs/${encodeURIComponent(handoffId)}/resolve`, {
       method: "POST",
     }),
   listEvalScenarios: () =>
@@ -95,12 +96,14 @@ export function useOpsStream(onEvent: (event: OpsEvent) => void): {
       };
       socket.onmessage = (msg) => {
         if (!active) return;
+        let parsed: OpsEvent;
         try {
-          const parsed = JSON.parse(String(msg.data)) as OpsEvent;
-          onEventRef.current(parsed);
-        } catch {
-          // Ignore malformed telemetry frames.
+          parsed = JSON.parse(String(msg.data)) as OpsEvent;
+        } catch (err) {
+          console.warn("Malformed /ws/ops frame ignored", err);
+          return;
         }
+        onEventRef.current(parsed);
       };
       socket.onclose = () => {
         if (!active) return;
@@ -191,6 +194,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       socketRef.current = ws;
 
       ws.onopen = () => {
+        if (socketRef.current !== ws) return;
         setConnected(true);
         const setupPayload: Record<string, unknown> = {
           type: "setup",
@@ -207,7 +211,14 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       };
 
       ws.onmessage = (event) => {
-        const payload = JSON.parse(String(event.data)) as Record<string, unknown>;
+        if (socketRef.current !== ws) return;
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(String(event.data)) as Record<string, unknown>;
+        } catch {
+          setError("Received malformed JSON frame from ConversationRelay WebSocket.");
+          return;
+        }
         const type = String(payload.type ?? "unknown");
         pushFrame("inbound", type, payload);
 
@@ -262,10 +273,12 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       };
 
       ws.onerror = () => {
+        if (socketRef.current !== ws) return;
         setError("Could not connect to ConversationRelay WebSocket. Ensure backend is running.");
       };
 
       ws.onclose = () => {
+        if (socketRef.current !== ws) return;
         setConnected(false);
         setStreaming(false);
       };

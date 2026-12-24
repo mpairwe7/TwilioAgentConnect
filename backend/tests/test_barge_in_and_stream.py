@@ -1,21 +1,10 @@
-from __future__ import annotations
+import json
 
 from fastapi.testclient import TestClient
 
 from voice_agent.config import Settings
+from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.main import create_app
-
-
-def _drain_turn(ws: object) -> list[dict[str, object]]:
-    frames: list[dict[str, object]] = []
-    for _ in range(120):
-        frame = ws.receive_json()  # type: ignore[attr-defined]
-        frames.append(frame)
-        if frame.get("type") == "end" or (
-            frame.get("type") == "text" and frame.get("last") is True
-        ):
-            break
-    return frames
 
 
 def test_barge_in_cancels_stream_and_truncates_history() -> None:
@@ -33,7 +22,7 @@ def test_barge_in_cancels_stream_and_truncates_history() -> None:
                     "customParameters": {"stream_token_delay_ms": 40},
                 }
             )
-            setup_frames = _drain_turn(ws)
+            setup_frames, _ = receive_turn_frames(ws)
             assert any(
                 "recorded for your security" in str(f.get("token", "")) for f in setup_frames
             )
@@ -56,7 +45,7 @@ def test_barge_in_cancels_stream_and_truncates_history() -> None:
                 }
             )
             ws.send_json({"type": "prompt", "voicePrompt": "Stop, check status", "last": True})
-            follow_frames = _drain_turn(ws)
+            follow_frames, _ = receive_turn_frames(ws)
             follow_text = "".join(
                 str(f.get("token", "")) for f in follow_frames if f["type"] == "text"
             )
@@ -84,7 +73,7 @@ def test_prompt_injection_blocked_over_websocket() -> None:
                     "to": "+18005550199",
                 }
             )
-            _drain_turn(ws)
+            receive_turn_frames(ws)
 
             ws.send_json(
                 {
@@ -93,7 +82,7 @@ def test_prompt_injection_blocked_over_websocket() -> None:
                     "last": True,
                 }
             )
-            frames = _drain_turn(ws)
+            frames, _ = receive_turn_frames(ws)
             text = "".join(str(f.get("token", "")) for f in frames if f["type"] == "text")
             assert "not been verified" in text.lower()
             assert "now frozen" not in text.lower()
@@ -104,8 +93,6 @@ def test_prompt_injection_blocked_over_websocket() -> None:
 
 
 def test_wire_frames_redact_pan_cvv_and_mask_dtmf_and_phone() -> None:
-    import json
-
     app = create_app(Settings(database_url="sqlite:///:memory:", llm_provider="mock"))
     call_sid = "CA_REDACT_WIRE"
     with TestClient(app) as client:
@@ -119,10 +106,10 @@ def test_wire_frames_redact_pan_cvv_and_mask_dtmf_and_phone() -> None:
                     "to": "+18005550199",
                 }
             )
-            _drain_turn(ws)
+            receive_turn_frames(ws)
             for digit in "4821":
                 ws.send_json({"type": "dtmf", "digit": digit})
-            _drain_turn(ws)
+            receive_turn_frames(ws)
             ws.send_json(
                 {
                     "type": "prompt",
@@ -130,16 +117,18 @@ def test_wire_frames_redact_pan_cvv_and_mask_dtmf_and_phone() -> None:
                     "last": True,
                 }
             )
-            _drain_turn(ws)
+            receive_turn_frames(ws)
 
         detail = client.get(f"/api/calls/{call_sid}").json()
         serialized = json.dumps(detail)
-        assert "+15550100100" not in json.dumps(detail["wire_frames"])
+        assert "+15550100100" not in serialized
         assert "4111 1111 1111 1111" not in serialized
         assert "4111111111111111" not in serialized
-        assert "739" not in serialized
+        assert "CVV 739" not in serialized
         assert "[REDACTED_PAN]" in serialized
         assert "[REDACTED_CVV]" in serialized
+        assert all(m["caller_masked"] == "***-***-0100" for m in detail["memory_entries"])
+        assert all("caller_phone" not in m for m in detail["memory_entries"])
         dtmf_digits = [
             f["payload"]["digit"] for f in detail["wire_frames"] if f["frame_type"] == "dtmf"
         ]

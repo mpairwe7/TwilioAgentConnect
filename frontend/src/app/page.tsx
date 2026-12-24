@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, PhoneCall } from "lucide-react";
 import { CallRoster } from "@/components/CallRoster";
 import { CallSimulator } from "@/components/CallSimulator";
@@ -41,26 +41,38 @@ export default function CommandCenterPage() {
   const [drainBusy, setDrainBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectedCallRef = useRef<string | null>(null);
+  selectedCallRef.current = selectedCallSid;
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
+  useEffect(() => {
+    api
+      .listEvalScenarios()
+      .then((res) => setScenarios(res.scenarios))
+      .catch(() => {});
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [sys, callRes, hoRes, scRes, runRes] = await Promise.all([
+      const [sys, callRes, hoRes, runRes] = await Promise.all([
         api.getStatus(),
         api.listCalls(statusFilter),
         api.listHandoffs(),
-        api.listEvalScenarios(),
         api.listEvalRuns(),
       ]);
       setStatus(sys);
       setCalls(callRes.calls);
       setHandoffs(hoRes.handoffs);
-      setScenarios(scRes.scenarios);
       setEvalRuns(runRes.runs);
       setError(null);
-      if (!selectedCallSid && callRes.calls.length > 0) {
+      if (!selectedCallRef.current && callRes.calls.length > 0) {
         setSelectedCallSid(callRes.calls[0].call_sid);
       }
     } catch (err) {
@@ -72,7 +84,7 @@ export default function CommandCenterPage() {
     } finally {
       setLoadingCalls(false);
     }
-  }, [selectedCallSid, statusFilter]);
+  }, [statusFilter]);
 
   const refreshCallDetail = useCallback(async (callSid: string | null) => {
     if (!callSid) {
@@ -97,13 +109,16 @@ export default function CommandCenterPage() {
 
   const handleOpsEvent = useCallback(
     (event: OpsEvent) => {
-      void refreshAll();
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       const eventSid = String(event.payload.call_sid ?? "");
-      if (eventSid && eventSid === selectedCallSid) {
-        void refreshCallDetail(eventSid);
-      }
+      refreshTimerRef.current = setTimeout(() => {
+        void refreshAll();
+        if (eventSid && eventSid === selectedCallRef.current) {
+          void refreshCallDetail(eventSid);
+        }
+      }, 250);
     },
-    [refreshAll, refreshCallDetail, selectedCallSid],
+    [refreshAll, refreshCallDetail],
   );
 
   const { connected: opsConnected } = useOpsStream(handleOpsEvent);
@@ -221,6 +236,8 @@ export default function CommandCenterPage() {
             selectedCallSid={selectedCallSid}
             statusFilter={statusFilter}
             loading={loadingCalls}
+            budgetMs={status?.ttft_budget_ms ?? 500}
+            warnMs={status?.ttft_warn_ms ?? 700}
             onFilterChange={setStatusFilter}
             onSelectCall={setSelectedCallSid}
             onRefresh={() => void refreshAll()}
@@ -237,7 +254,11 @@ export default function CommandCenterPage() {
                     onForceHandoff={(sid) => void handleForceHandoff(sid)}
                   />
                   <div className="flex-1">
-                    <TranscriptStream turns={selectedDetail.turns} />
+                    <TranscriptStream
+                      turns={selectedDetail.turns}
+                      budgetMs={status?.ttft_budget_ms ?? 500}
+                      warnMs={status?.ttft_warn_ms ?? 700}
+                    />
                   </div>
                   <LatencyWaterfall
                     turns={selectedDetail.turns}

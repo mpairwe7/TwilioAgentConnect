@@ -74,7 +74,7 @@ export interface RelayWireFrame {
 export interface MemoryEntry {
   memory_id: string;
   customer_id: string | null;
-  caller_phone: string;
+  caller_masked: string;
   channel: string;
   summary: string;
   tags: string[];

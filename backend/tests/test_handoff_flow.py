@@ -1,23 +1,10 @@
-from __future__ import annotations
-
 import json
 
 from fastapi.testclient import TestClient
 
 from voice_agent.config import Settings
+from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.main import create_app
-
-
-def _drain(ws: object) -> list[dict[str, object]]:
-    frames: list[dict[str, object]] = []
-    for _ in range(80):
-        frame = ws.receive_json()  # type: ignore[attr-defined]
-        frames.append(frame)
-        if frame.get("type") == "end" or (
-            frame.get("type") == "text" and frame.get("last") is True
-        ):
-            break
-    return frames
 
 
 def test_high_value_dispute_emits_redacted_handoff_and_conference_twiml() -> None:
@@ -34,23 +21,20 @@ def test_high_value_dispute_emits_redacted_handoff_and_conference_twiml() -> Non
                     "to": "+18005550199",
                 }
             )
-            _drain(ws)
+            receive_turn_frames(ws)
             for digit in "4821":
                 ws.send_json({"type": "dtmf", "digit": digit})
-            _drain(ws)
+            receive_turn_frames(ws)
 
             ws.send_json(
                 {
                     "type": "prompt",
-                    "voicePrompt": "Dispute $4,200 unauthorized charge on 4111 1111 1111 1111",
+                    "voicePrompt": "On Dec 24 I saw an unauthorized charge of $4,200 to dispute on 4111 1111 1111 1111",
                     "last": True,
                 }
             )
-            frames = _drain(ws)
-            end_frame = next((f for f in frames if f["type"] == "end"), None)
-            if end_frame is None:
-                end_frame = ws.receive_json()
-            assert end_frame["type"] == "end"
+            _, end_frame = receive_turn_frames(ws)
+            assert end_frame is not None
 
             handoff_data = str(end_frame["handoffData"])
             assert "4111" not in handoff_data

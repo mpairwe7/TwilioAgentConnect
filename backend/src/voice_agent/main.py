@@ -1,13 +1,12 @@
-"""FastAPI entrypoint for Aegis Voice TAC + ConversationRelay runtime."""
-
-from __future__ import annotations
-
 import json
+import os
 import signal
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+import structlog
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -29,13 +28,15 @@ from voice_agent.protocol import (
 )
 from voice_agent.runtime.drain import DrainController
 from voice_agent.runtime.orchestrator import TurnOrchestrator
-from voice_agent.security.twilio_auth import verify_twilio_request
+from voice_agent.security.twilio_auth import verify_twilio_request, verify_twilio_websocket
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.stores.durable import create_durable_store
 from voice_agent.stores.hot_state import create_hot_state_store
 from voice_agent.tac_bridge import TACIntegration
 from voice_agent.tools.fraud_pack import build_fraud_domain_pack
 from voice_agent.tools.runner import TimeoutToolRunner
+
+logger = structlog.get_logger(__name__)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -76,18 +77,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.tool_runner = tool_runner
         app.state.tools = tools
 
-        def _handle_sigterm(*_: Any) -> None:
-            drain.start_drain()
+        previous_sigterm: Any = None
+        installed_sigterm = threading.current_thread() is threading.main_thread()
 
-        try:
-            signal.signal(signal.SIGTERM, _handle_sigterm)
-        except ValueError:
-            pass
+        def _handle_sigterm(signum: int, frame: Any) -> None:
+            drain.start_drain()
+            if callable(previous_sigterm):
+                previous_sigterm(signum, frame)
+            elif previous_sigterm == signal.SIG_DFL:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+
+        if installed_sigterm:
+            previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 
         try:
             yield
         finally:
-            await drain.wait_or_handoff(timeout_seconds=min(cfg.drain_timeout_seconds, 2))
+            await drain.wait_or_handoff(timeout_seconds=cfg.drain_timeout_seconds)
+            if installed_sigterm and previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
             await hot_state.close()
             await durable.close()
 
@@ -144,6 +153,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.websocket("/ws/ops")
     async def ops_websocket(websocket: WebSocket) -> None:
+        expected_key = websocket.app.state.settings.operator_api_key
+        if expected_key and websocket.query_params.get("api_key", "") != expected_key:
+            await websocket.close(code=1008)
+            return
         ops_bus: OpsEventBus = websocket.app.state.ops_bus
         await ops_bus.connect(websocket)
         try:
@@ -156,8 +169,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.websocket("/ws/conversation-relay")
     async def conversation_relay_websocket(websocket: WebSocket) -> None:
-        await websocket.accept()
         state = websocket.app.state
+        if not verify_twilio_websocket(websocket, state.settings):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
 
         async def _send_message(msg: OutboundRelayMessage) -> None:
             await websocket.send_json(msg.model_dump(by_alias=True))
@@ -184,12 +200,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 event = parse_inbound_event(payload)
 
                 if isinstance(event, SetupEvent):
+                    if registered_sid and registered_sid != event.call_sid:
+                        state.drain.unregister(registered_sid)
                     await orchestrator.handle_setup(event)
                     registered_sid = event.call_sid
-                    state.drain.register(
-                        registered_sid,
-                        lambda: orchestrator.trigger_warm_handoff("supervisor_takeover"),
-                    )
+
+                    async def _on_handoff(reason_code: str) -> None:
+                        await orchestrator.trigger_warm_handoff(reason_code)
+
+                    state.drain.register(registered_sid, _on_handoff)
                 elif isinstance(event, PromptEvent):
                     await orchestrator.handle_prompt(event)
                 elif isinstance(event, InterruptEvent):
@@ -200,7 +219,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await orchestrator.handle_error(event)
         except WebSocketDisconnect:
             pass
-        except Exception:
+        except Exception as exc:
+            logger.warning("relay_ws_error", call_sid=orchestrator.call_sid, error=str(exc))
             if orchestrator.call_sid:
                 await orchestrator.trigger_warm_handoff("runtime_error", urgency="HIGH")
         finally:

@@ -1,17 +1,13 @@
-"""Deterministic PCI and PII redaction applied across all voice boundaries."""
-
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass, field
 
-_PAN_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,18}\d(?!\d)")
+_PAN_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _SSN_RE = re.compile(
-    r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)|\b(?:ssn|social security(?:\s+number)?)\s*(?:is|:)?\s*(\d{9})\b",
+    r"(?<!\d)\d{3}[ -]\d{2}[ -]\d{4}(?!\d)|\b(?:ssn|social security(?:\s+number)?)\s*(?:is|:|-)?\s*(\d{9})\b",
     re.IGNORECASE,
 )
 _CVV_RE = re.compile(
-    r"\b(?:cvv|cvc|security code|card verification(?:\s+code)?)\s*(?:is|:)?\s*(\d{3,4})\b",
+    r"\b(?:cvv|cvc|security code|card verification(?:\s+code)?)(?:\s+number)?\s*(?:is|:|-)?\s*(\d{3,4})\b",
     re.IGNORECASE,
 )
 
@@ -52,7 +48,9 @@ class PIIRedactor:
             nonlocal total
             raw = match.group(0)
             digits = re.sub(r"[ -]", "", raw)
-            if len(digits) >= 13 and (_passes_luhn(digits) or len(digits) == 16):
+            if len(digits) >= 13 and (
+                _passes_luhn(digits) or (len(digits) == 16 and (" " in raw or "-" in raw))
+            ):
                 total += 1
                 categories.add("PAN")
                 return "[REDACTED_PAN]"

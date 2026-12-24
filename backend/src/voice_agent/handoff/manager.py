@@ -1,8 +1,5 @@
-"""Warm handoff packet construction, persistence, and Twilio conference TwiML generation."""
-
-from __future__ import annotations
-
 import html
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -47,8 +44,6 @@ def _recommend_next_step(reason_code: str) -> str:
 
 
 class HandoffManager:
-    """Builds PCI-redacted handoff packets and conference TwiML with zero silent drops."""
-
     def __init__(self, durable: DurableStore, ops_bus: OpsEventBus) -> None:
         self._durable = durable
         self._ops_bus = ops_bus
@@ -121,15 +116,14 @@ class HandoffManager:
 
     @staticmethod
     def build_conference_twiml(handoff_data_raw: str) -> str:
-        safe_id = "general"
-        try:
-            import json
-
-            parsed = json.loads(handoff_data_raw) if handoff_data_raw else {}
-            if isinstance(parsed, dict) and parsed.get("handoff_id"):
-                safe_id = str(parsed["handoff_id"]).replace(" ", "-")[:40]
-        except Exception:
-            safe_id = "general"
+        safe_id = f"fallback-{uuid.uuid4().hex[:8]}"
+        if handoff_data_raw:
+            try:
+                parsed = json.loads(handoff_data_raw)
+                if isinstance(parsed, dict) and parsed.get("handoff_id"):
+                    safe_id = str(parsed["handoff_id"]).replace(" ", "-")[:40]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
         room_name = html.escape(f"aegis-handoff-{safe_id}", quote=True)
         return (
             '<?xml version="1.0" encoding="UTF-8"?>'

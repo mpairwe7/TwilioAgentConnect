@@ -1,7 +1,3 @@
-"""Real-time operational event broadcast bus for /ws/ops subscribers."""
-
-from __future__ import annotations
-
 import asyncio
 from datetime import UTC, datetime
 from typing import Any
@@ -10,8 +6,6 @@ from fastapi import WebSocket
 
 
 class OpsEventBus:
-    """Fan-out hub pushing call telemetry, guardrails, latencies, and handoff events."""
-
     def __init__(self) -> None:
         self._subscribers: set[WebSocket] = set()
         self._lock = asyncio.Lock()
