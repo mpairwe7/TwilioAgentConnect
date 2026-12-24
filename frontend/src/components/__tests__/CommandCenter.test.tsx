@@ -1,5 +1,6 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { CallRoster } from "@/components/CallRoster";
 import { CallSimulator } from "@/components/CallSimulator";
 import { ContextInspector } from "@/components/ContextInspector";
 import { EvalLab } from "@/components/EvalLab";
@@ -208,7 +209,7 @@ describe("Aegis Voice Command Center components", () => {
       />,
     );
     expect(screen.getByText("100%")).toBeInTheDocument();
-    expect(screen.getByText("PASS")).toBeInTheDocument();
+    expect(within(screen.getByRole("table")).getByText("PASS")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /run full eval suite/i }));
     expect(onRun).toHaveBeenCalledTimes(1);
   });
@@ -397,5 +398,166 @@ describe("Aegis Voice Command Center components", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("exposes aria-pressed on Drain node and renders mobile bottom navigation", () => {
+    const onTabChange = vi.fn();
+    render(
+      <TopBar
+        activeTab="ops"
+        onTabChange={onTabChange}
+        status={{
+          service: "aegis-voice",
+          region: "us1",
+          tac_sdk_version: "2.8.0",
+          tac_mode: "simulator",
+          twilio_configured: false,
+          stt_provider: "deepgram",
+          stt_fallback_provider: "google",
+          tts_provider: "elevenlabs",
+          tts_voice: "Jessica-flash_v2_5",
+          llm_provider: "mock",
+          hot_state_backend: "in_memory",
+          durable_backend: "sqlite",
+          active_calls: 1,
+          total_calls: 2,
+          queued_handoffs: 2,
+          draining: true,
+          p50_ttft_ms: 12,
+          p95_ttft_ms: 40,
+          ttft_budget_ms: 500,
+          ttft_warn_ms: 700,
+          tool_filler_delay_ms: 450,
+          tool_timeout_ms: 1800,
+        }}
+        opsConnected={true}
+        queuedHandoffs={2}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        drainBusy={false}
+        onToggleDrain={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Drain node" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const mobileNav = screen.getByRole("navigation", { name: "Mobile sections" });
+    fireEvent.click(within(mobileNav).getByRole("button", { name: /handoffs/i }));
+    expect(onTabChange).toHaveBeenCalledWith("handoffs");
+  });
+
+  it("sets aria-pressed on CallRoster filters and aria-current on selected call", () => {
+    render(
+      <CallRoster
+        calls={[MOCK_CALL]}
+        selectedCallSid="CA_UI_1"
+        statusFilter="LIVE"
+        loading={false}
+        onFilterChange={vi.fn()}
+        onSelectCall={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenSimulator={vi.fn()}
+      />,
+    );
+    const filterGroup = screen.getByRole("group", { name: "Filter calls by status" });
+    expect(within(filterGroup).getByRole("button", { name: "Live" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(within(filterGroup).getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: /Maya Lin/i })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  });
+
+  it("supports W3C APG keyboard navigation and tabpanel linkage in ContextInspector", () => {
+    render(<ContextInspector call={MOCK_CALL} />);
+    const memoryTab = screen.getByRole("tab", { name: /memory/i });
+    const auditTab = screen.getByRole("tab", { name: /audit log/i });
+    const wireTab = screen.getByRole("tab", { name: /wire frames/i });
+
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", memoryTab.id);
+
+    fireEvent.keyDown(memoryTab, { key: "ArrowRight" });
+    expect(auditTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", auditTab.id);
+
+    fireEvent.keyDown(auditTab, { key: "End" });
+    expect(wireTab).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(wireTab, { key: "Home" });
+    expect(memoryTab).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(memoryTab, { key: "ArrowLeft" });
+    expect(wireTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("exposes aria-current step and screen-reader status labels in GuardrailStepper", () => {
+    render(
+      <GuardrailStepper call={MOCK_CALL} forcingHandoff={false} onForceHandoff={vi.fn()} />,
+    );
+    const authorizedItem = screen.getByText("Authorized").closest("li");
+    const disclosureItem = screen.getByText("Disclosure").closest("li");
+    const terminalItem = screen.getByText("Handoff / Closed").closest("li");
+    expect(authorizedItem).toHaveAttribute("aria-current", "step");
+    expect(authorizedItem).toHaveTextContent("current");
+    expect(disclosureItem).toHaveTextContent("completed");
+    expect(terminalItem).toHaveTextContent("pending");
+  });
+
+  it("exposes aria-expanded and renders mobile card list in EvalLab", () => {
+    render(
+      <EvalLab
+        scenarios={[MOCK_SCENARIO]}
+        runs={[MOCK_RUN]}
+        running={false}
+        onRunSuite={vi.fn()}
+      />,
+    );
+    const mobileList = screen.getByLabelText("Evaluation scenarios mobile list");
+    const mobileBtn = within(mobileList).getByRole("button", {
+      name: /verified card freeze happy path/i,
+    });
+    expect(mobileBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(mobileBtn);
+    expect(mobileBtn).toHaveAttribute("aria-expanded", "true");
+    expect(within(mobileList).getByText("card_frozen")).toBeInTheDocument();
+  });
+
+  it("copies conference room name from HandoffDesk", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <HandoffDesk
+        handoffs={[
+          {
+            ...MOCK_HANDOFF,
+            status: "CLAIMED",
+            claimed_by: "Jordan Hayes",
+            conference_room: "aegis-handoff-HO-TEST1234",
+            dial_status: "manual_join_required",
+          },
+        ]}
+        busyId={null}
+        onClaim={vi.fn()}
+        onResolve={vi.fn()}
+      />,
+    );
+    const copyBtn = screen.getByRole("button", {
+      name: /copy conference room aegis-handoff-HO-TEST1234/i,
+    });
+    await act(async () => {
+      fireEvent.click(copyBtn);
+    });
+    expect(writeText).toHaveBeenCalledWith("aegis-handoff-HO-TEST1234");
+    expect(await screen.findByText("Copied")).toBeInTheDocument();
   });
 });

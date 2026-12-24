@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { CheckCircle2, ShieldAlert, UserCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, CheckCircle2, Copy, ShieldAlert, UserCheck } from "lucide-react";
 import type { HandoffRecord } from "@/lib/types";
 
 interface HandoffDeskProps {
@@ -36,20 +36,41 @@ function statusColors(status: HandoffRecord["status"]): React.CSSProperties {
 export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDeskProps) {
   const [selectedId, setSelectedId] = useState<string | null>(handoffs[0]?.handoff_id ?? null);
   const [supervisorName, setSupervisorName] = useState("Jordan Hayes");
+  const [copiedRoom, setCopiedRoom] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
 
   const active =
     handoffs.find((h) => h.handoff_id === selectedId) ?? handoffs[0] ?? null;
 
+  const handleCopyRoom = async (room: string) => {
+    try {
+      await navigator.clipboard.writeText(room);
+      setCopiedRoom(room);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedRoom(null), 1500);
+    } catch {
+      // Clipboard may be unavailable outside HTTPS/localhost.
+    }
+  };
+
   return (
-    <div className="grid min-h-[calc(100vh-52px)] grid-cols-1 lg:grid-cols-[320px_1fr]">
+    <div className="grid min-h-[calc(100dvh-52px)] grid-cols-1 lg:grid-cols-[320px_1fr]">
       <aside
         className="border-b lg:border-r lg:border-b-0"
         style={{
           backgroundColor: "var(--bg-rail)",
           borderColor: "var(--border-rule)",
         }}
+        aria-label="Escalation queue"
       >
-        <div className="flex items-center justify-between border-b px-4 py-3" style={{ borderColor: "var(--border-rule)" }}>
+        <div
+          className="flex items-center justify-between border-b px-4 py-3"
+          style={{ borderColor: "var(--border-rule)" }}
+        >
           <h1 className="text-[15px] font-semibold tracking-tight">Handoff Queue</h1>
           <span className="font-mono-tech text-[11px]" style={{ color: "var(--text-secondary)" }}>
             {handoffs.length} total
@@ -72,8 +93,9 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                 <li key={item.handoff_id}>
                   <button
                     type="button"
+                    aria-current={selected ? "true" : undefined}
                     onClick={() => setSelectedId(item.handoff_id)}
-                    className="ops-transition flex w-full flex-col gap-1.5 px-4 py-3 text-left"
+                    className="ops-transition ops-row-btn flex min-h-[44px] w-full flex-col gap-1.5 px-4 py-3 text-left"
                     style={{
                       backgroundColor: selected ? "var(--bg-surface)" : "transparent",
                       boxShadow: selected ? "inset 0 0 0 1px var(--accent)" : "none",
@@ -105,7 +127,11 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
         )}
       </aside>
 
-      <main className="p-5">
+      <main id="main-content" tabIndex={-1} className="@container p-4 sm:p-5">
+        <div aria-live="polite" className="sr-only">
+          {copiedRoom ? `Conference room ${copiedRoom} copied.` : ""}
+        </div>
+
         {!active ? (
           <div
             className="rounded-[8px] border p-6"
@@ -167,16 +193,33 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                     Claimed by {active.claimed_by}
                   </p>
                 )}
-                {active.status === "CLAIMED" && (
-                  <p
-                    className="font-mono-tech text-[12px]"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    Conference Room:{" "}
-                    {active.conference_room ?? `aegis-handoff-${active.handoff_id}`}
-                    {active.dial_status ? ` · ${active.dial_status}` : ""}
-                  </p>
-                )}
+                {active.status === "CLAIMED" && (() => {
+                  const room = active.conference_room ?? `aegis-handoff-${active.handoff_id}`;
+                  return (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <p
+                        className="font-mono-tech text-[12px]"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        Conference Room: {room}
+                        {active.dial_status ? ` · ${active.dial_status}` : ""}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyRoom(room)}
+                        aria-label={`Copy conference room ${room}`}
+                        className="ops-transition ops-touch-target ops-btn-secondary inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-medium"
+                      >
+                        {copiedRoom === room ? (
+                          <Check className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+                        )}
+                        <span>{copiedRoom === room ? "Copied" : "Copy Room"}</span>
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -190,7 +233,7 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                       type="text"
                       value={supervisorName}
                       onChange={(e) => setSupervisorName(e.target.value)}
-                      className="h-9 rounded-[6px] border px-2.5 text-[13px]"
+                      className="ops-touch-target h-9 rounded-[6px] border px-2.5 text-[13px]"
                       style={{
                         backgroundColor: "var(--bg-canvas)",
                         borderColor: "var(--border-rule)",
@@ -201,8 +244,7 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                       type="button"
                       disabled={busyId === active.handoff_id}
                       onClick={() => onClaim(active.handoff_id, supervisorName.trim() || "On-Duty Lead")}
-                      className="ops-transition inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium text-white disabled:opacity-50"
-                      style={{ backgroundColor: "var(--accent)" }}
+                      className="ops-transition ops-touch-target ops-btn-primary inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
                     >
                       <UserCheck className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
                       Claim Handoff
@@ -214,12 +256,7 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                     type="button"
                     disabled={busyId === active.handoff_id}
                     onClick={() => onResolve(active.handoff_id)}
-                    className="ops-transition inline-flex h-9 items-center gap-1.5 rounded-[6px] border px-3 text-[13px] font-medium disabled:opacity-50"
-                    style={{
-                      backgroundColor: "var(--bg-surface)",
-                      borderColor: "var(--border-rule)",
-                      color: "var(--text-primary)",
-                    }}
+                    className="ops-transition ops-touch-target ops-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
                   >
                     <CheckCircle2 className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
                     Resolve Escalation
@@ -228,7 +265,7 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 @xl:grid-cols-2">
               <section
                 className="space-y-2 rounded-[8px] border p-4"
                 style={{

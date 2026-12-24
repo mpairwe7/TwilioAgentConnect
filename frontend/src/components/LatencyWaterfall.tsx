@@ -1,5 +1,6 @@
 "use client";
 
+import { memo } from "react";
 import type { TurnRecord } from "@/lib/types";
 
 interface LatencyWaterfallProps {
@@ -8,7 +9,7 @@ interface LatencyWaterfallProps {
   warnMs?: number;
 }
 
-export function LatencyWaterfall({
+export const LatencyWaterfall = memo(function LatencyWaterfall({
   turns,
   budgetMs = 500,
   warnMs = 700,
@@ -35,15 +36,15 @@ export function LatencyWaterfall({
           style={{ color: "var(--text-secondary)" }}
         >
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--accent)" }} />
+            <span className="wf-seg-guardrail inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--accent)" }} />
             Guardrail
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--warn)" }} />
+            <span className="wf-seg-tool inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--warn)" }} />
             Tool
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--ok)" }} />
+            <span className="wf-seg-stream inline-block h-2 w-2 rounded-[2px]" style={{ backgroundColor: "var(--ok)" }} />
             Stream
           </span>
           <span className="inline-flex items-center gap-1">
@@ -70,9 +71,9 @@ export function LatencyWaterfall({
             const guardPct = Math.min(100, (guardMs / maxTotal) * 100);
             const toolPct = Math.min(100 - guardPct, (toolMs / maxTotal) * 100);
             const streamPct = Math.min(100 - guardPct - toolPct, (streamMs / maxTotal) * 100);
-            const ttftLeft = Math.min(100, (latency.llm_ttft_ms / maxTotal) * 100);
-            const budgetLeft = Math.min(100, (budgetMs / maxTotal) * 100);
-            const warnLeft = Math.min(100, (warnMs / maxTotal) * 100);
+            const ttftLeft = Math.min(99, Math.max(1, (latency.llm_ttft_ms / maxTotal) * 100));
+            const budgetLeft = Math.min(99, (budgetMs / maxTotal) * 100);
+            const warnLeft = Math.min(99, (warnMs / maxTotal) * 100);
 
             return (
               <div
@@ -92,6 +93,7 @@ export function LatencyWaterfall({
                   <div className="flex h-full w-full">
                     {guardMs > 0 && (
                       <div
+                        className="wf-seg-guardrail"
                         style={{
                           width: `${Math.max(guardPct, 0.8)}%`,
                           backgroundColor: "var(--accent)",
@@ -101,6 +103,7 @@ export function LatencyWaterfall({
                     )}
                     {toolMs > 0 && (
                       <div
+                        className="wf-seg-tool"
                         style={{
                           width: `${Math.max(toolPct, 1.2)}%`,
                           backgroundColor: "var(--warn)",
@@ -110,6 +113,7 @@ export function LatencyWaterfall({
                     )}
                     {streamMs > 0 && (
                       <div
+                        className="wf-seg-stream"
                         style={{
                           width: `${Math.max(streamPct, 0.8)}%`,
                           backgroundColor: "var(--ok)",
@@ -121,7 +125,7 @@ export function LatencyWaterfall({
                   <div
                     data-testid="ttft-marker"
                     aria-label={`Cumulative TTFT ${Math.round(latency.llm_ttft_ms)} ms`}
-                    className="pointer-events-none absolute top-0 bottom-0 w-0.5"
+                    className="wf-marker pointer-events-none absolute top-0 bottom-0 w-0.5"
                     style={{ left: `${ttftLeft}%`, backgroundColor: "var(--text-primary)" }}
                     title={`Cumulative TTFT: ${latency.llm_ttft_ms} ms`}
                   />
@@ -156,4 +160,4 @@ export function LatencyWaterfall({
       )}
     </section>
   );
-}
+});

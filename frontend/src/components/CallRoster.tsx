@@ -1,5 +1,6 @@
 "use client";
 
+import { memo } from "react";
 import { PhoneIncoming, RefreshCw } from "lucide-react";
 import type { CallSummary } from "@/lib/types";
 
@@ -52,7 +53,7 @@ function ttftColor(ms: number | null, budgetMs: number, warnMs: number): string 
   return "var(--danger)";
 }
 
-export function CallRoster({
+export const CallRoster = memo(function CallRoster({
   calls,
   selectedCallSid,
   statusFilter,
@@ -66,7 +67,7 @@ export function CallRoster({
 }: CallRosterProps) {
   return (
     <aside
-      className="flex w-full shrink-0 flex-col border-b lg:h-[calc(100vh-52px)] lg:w-[280px] lg:border-r lg:border-b-0"
+      className="flex max-h-[38dvh] w-full shrink-0 flex-col border-b lg:h-[calc(100dvh-52px)] lg:max-h-none lg:w-[280px] lg:border-r lg:border-b-0"
       style={{
         backgroundColor: "var(--bg-rail)",
         borderColor: "var(--border-rule)",
@@ -79,26 +80,27 @@ export function CallRoster({
           type="button"
           onClick={onRefresh}
           aria-label="Refresh call roster"
-          className="ops-transition inline-flex h-7 w-7 items-center justify-center rounded-[5px] border"
-          style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: "var(--border-rule)",
-            color: "var(--text-secondary)",
-          }}
+          className="ops-transition ops-touch-target ops-btn-secondary inline-flex h-7 w-7 items-center justify-center rounded-[5px]"
+          style={{ color: "var(--text-secondary)" }}
         >
           <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
         </button>
       </div>
 
-      <div className="flex flex-wrap gap-1 px-3 pb-2.5">
+      <div
+        role="group"
+        aria-label="Filter calls by status"
+        className="flex flex-wrap gap-1 px-3 pb-2.5"
+      >
         {FILTERS.map((filter) => {
           const active = statusFilter === filter;
           return (
             <button
               key={filter}
               type="button"
+              aria-pressed={active}
               onClick={() => onFilterChange(filter)}
-              className="ops-transition rounded-[5px] border px-2 py-0.5 text-[11px] font-medium"
+              className="ops-transition ops-chip-btn rounded-[5px] border px-2 py-0.5 text-[11px] font-medium"
               style={{
                 backgroundColor: active ? "var(--accent-tint)" : "var(--bg-surface)",
                 borderColor: active ? "var(--accent)" : "var(--border-rule)",
@@ -141,8 +143,7 @@ export function CallRoster({
             <button
               type="button"
               onClick={onOpenSimulator}
-              className="ops-transition rounded-[6px] px-2.5 py-1.5 text-[12px] font-medium text-white"
-              style={{ backgroundColor: "var(--accent)" }}
+              className="ops-transition ops-touch-target ops-btn-primary rounded-[6px] px-2.5 py-1.5 text-[12px] font-medium"
             >
               Open Call Simulator
             </button>
@@ -155,8 +156,9 @@ export function CallRoster({
                 <li key={call.call_sid}>
                   <button
                     type="button"
+                    aria-current={selected ? "true" : undefined}
                     onClick={() => onSelectCall(call.call_sid)}
-                    className="ops-transition flex w-full flex-col gap-1.5 px-3 py-2.5 text-left"
+                    className="ops-transition ops-row-btn flex min-h-[44px] w-full flex-col gap-1.5 px-3 py-2.5 text-left"
                     style={{
                       backgroundColor: selected ? "var(--bg-surface)" : "transparent",
                       boxShadow: selected ? "inset 0 0 0 1px var(--accent)" : "none",
@@ -190,10 +192,7 @@ export function CallRoster({
                         {call.stage.replaceAll("_", " ")}
                       </span>
                       {call.guardrail.pii_redaction_count > 0 && (
-                        <span
-                          className="font-mono-tech"
-                          style={{ color: "var(--warn)" }}
-                        >
+                        <span className="font-mono-tech" style={{ color: "var(--warn)" }}>
                           {call.guardrail.pii_redaction_count} redacted
                         </span>
                       )}
@@ -207,4 +206,4 @@ export function CallRoster({
       </div>
     </aside>
   );
-}
+});

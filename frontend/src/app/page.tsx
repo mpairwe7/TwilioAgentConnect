@@ -22,6 +22,8 @@ import type {
   SystemStatus,
 } from "@/lib/types";
 
+const TAB_ORDER: ActiveTab[] = ["ops", "handoffs", "simulator", "evals"];
+
 export default function CommandCenterPage() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("ops");
   const [theme, setTheme] = useState<"light" | "dark">("light");
@@ -40,6 +42,7 @@ export default function CommandCenterPage() {
   const [evalRunning, setEvalRunning] = useState(false);
   const [drainBusy, setDrainBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState("");
 
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyCallSidsRef = useRef<Set<string>>(new Set());
@@ -48,8 +51,47 @@ export default function CommandCenterPage() {
   selectedCallRef.current = selectedCallSid;
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    const current = document.documentElement.dataset.theme;
+    if (current === "dark" || current === "light") {
+      setTheme(current);
+    }
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = next;
+      try {
+        localStorage.setItem("aegis-theme", next);
+      } catch {
+        // Storage may be blocked in restricted browser contexts.
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const match = /^Digit([1-4])$/.exec(event.code);
+      if (!match) return;
+      const idx = Number(match[1]) - 1;
+      event.preventDefault();
+      setActiveTab(TAB_ORDER[idx]);
+    };
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, []);
 
   useEffect(() => {
     api
@@ -140,11 +182,22 @@ export default function CommandCenterPage() {
   );
 
   const { connected: opsConnected } = useOpsStream(handleOpsEvent);
+  const prevConnectedRef = useRef<boolean | null>(null);
+
+  useEffect(() => {
+    if (prevConnectedRef.current !== null && prevConnectedRef.current !== opsConnected) {
+      setAnnouncement(
+        opsConnected ? "Live telemetry feed connected." : "Telemetry feed disconnected; reconnecting.",
+      );
+    }
+    prevConnectedRef.current = opsConnected;
+  }, [opsConnected]);
 
   const handleForceHandoff = async (callSid: string) => {
     setForcingHandoff(true);
     try {
       await api.forceHandoff(callSid);
+      setAnnouncement(`Warm handoff triggered for ${callSid}.`);
       await refreshAll();
       await refreshCallDetail(callSid);
     } catch (err) {
@@ -161,6 +214,7 @@ export default function CommandCenterPage() {
       setHandoffs((prev) =>
         prev.map((item) => (item.handoff_id === handoffId ? { ...item, ...claimed } : item)),
       );
+      setAnnouncement(`Handoff ${handoffId} claimed by ${supervisorName}.`);
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to claim handoff.");
@@ -173,6 +227,7 @@ export default function CommandCenterPage() {
     setBusyHandoffId(handoffId);
     try {
       await api.resolveHandoff(handoffId);
+      setAnnouncement(`Handoff ${handoffId} resolved.`);
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to resolve handoff.");
@@ -184,7 +239,8 @@ export default function CommandCenterPage() {
   const handleRunEvalSuite = async () => {
     setEvalRunning(true);
     try {
-      await api.runEvalSuite();
+      const report = await api.runEvalSuite();
+      setAnnouncement(`Evaluation suite finished: ${report.passed} of ${report.total} passed.`);
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Evaluation run failed.");
@@ -199,6 +255,7 @@ export default function CommandCenterPage() {
     try {
       const res = await api.setDrain(!status.draining);
       setStatus((prev) => (prev ? { ...prev, draining: res.draining } : prev));
+      setAnnouncement(res.draining ? "Node entered drain mode." : "Node resumed accepting calls.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to toggle drain state.");
     } finally {
@@ -206,12 +263,36 @@ export default function CommandCenterPage() {
     }
   };
 
+  const handleRefreshAll = useCallback(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  const handleOpenSimulator = useCallback(() => {
+    setActiveTab("simulator");
+  }, []);
+
+  const handleSimulatorCallStarted = useCallback(
+    (sid: string) => {
+      setSelectedCallSid(sid);
+      void refreshAll();
+    },
+    [refreshAll],
+  );
+
   const queuedHandoffs = handoffs.filter((h) => h.status === "QUEUED").length;
   const visibleDetail =
     selectedDetail && selectedDetail.call_sid === selectedCallSid ? selectedDetail : null;
 
   return (
-    <div className="min-h-screen" style={{ backgroundColor: "var(--bg-canvas)" }}>
+    <div className="min-h-dvh pb-20 md:pb-0" style={{ backgroundColor: "var(--bg-canvas)" }}>
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
+
+      <div aria-live="polite" aria-atomic="true" className="sr-only">
+        {announcement}
+      </div>
+
       <TopBar
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -219,7 +300,7 @@ export default function CommandCenterPage() {
         opsConnected={opsConnected}
         queuedHandoffs={queuedHandoffs}
         theme={theme}
-        onToggleTheme={() => setTheme((prev) => (prev === "light" ? "dark" : "light"))}
+        onToggleTheme={handleToggleTheme}
         drainBusy={drainBusy}
         onToggleDrain={() => void handleToggleDrain()}
       />
@@ -235,17 +316,13 @@ export default function CommandCenterPage() {
           }}
         >
           <span className="inline-flex items-center gap-1.5 font-medium">
-            <AlertTriangle className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
+            <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.6} aria-hidden="true" />
             {error}
           </span>
           <button
             type="button"
             onClick={() => void refreshAll()}
-            className="rounded-[5px] border px-2 py-0.5 text-[11px] font-medium"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--danger-border)",
-            }}
+            className="ops-transition ops-touch-target ops-btn-danger rounded-[5px] px-2.5 py-1 text-[11px] font-medium"
           >
             Retry
           </button>
@@ -263,14 +340,14 @@ export default function CommandCenterPage() {
             warnMs={status?.ttft_warn_ms ?? 700}
             onFilterChange={setStatusFilter}
             onSelectCall={setSelectedCallSid}
-            onRefresh={() => void refreshAll()}
-            onOpenSimulator={() => setActiveTab("simulator")}
+            onRefresh={handleRefreshAll}
+            onOpenSimulator={handleOpenSimulator}
           />
 
-          <main className="flex min-w-0 flex-1 flex-col xl:flex-row">
+          <main id="main-content" tabIndex={-1} className="flex min-w-0 flex-1 flex-col xl:flex-row">
             {visibleDetail ? (
               <>
-                <div className="flex min-w-0 flex-1 flex-col lg:h-[calc(100vh-52px)] lg:overflow-y-auto">
+                <div className="flex min-w-0 flex-1 flex-col lg:h-[calc(100dvh-52px)] lg:overflow-y-auto">
                   <GuardrailStepper
                     call={visibleDetail}
                     forcingHandoff={forcingHandoff}
@@ -292,7 +369,7 @@ export default function CommandCenterPage() {
                 <ContextInspector call={visibleDetail} />
               </>
             ) : (
-              <div className="flex flex-1 items-center justify-center p-8">
+              <div className="flex flex-1 items-center justify-center p-6 sm:p-8">
                 <div
                   className="max-w-md space-y-3 rounded-[8px] border p-6"
                   style={{
@@ -314,24 +391,18 @@ export default function CommandCenterPage() {
                     Call Simulator to watch deterministic guardrails, barge-in cuts, spoken fillers,
                     and TTFT waterfalls stream in real time.
                   </p>
-                  <div className="flex gap-2 pt-1">
+                  <div className="flex flex-wrap gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => setActiveTab("simulator")}
-                      className="ops-transition rounded-[6px] px-3 py-1.5 text-[13px] font-medium text-white"
-                      style={{ backgroundColor: "var(--accent)" }}
+                      className="ops-transition ops-touch-target ops-btn-primary rounded-[6px] px-3 py-1.5 text-[13px] font-medium"
                     >
                       Open Call Simulator
                     </button>
                     <button
                       type="button"
                       onClick={() => setActiveTab("evals")}
-                      className="ops-transition rounded-[6px] border px-3 py-1.5 text-[13px] font-medium"
-                      style={{
-                        backgroundColor: "var(--bg-surface)",
-                        borderColor: "var(--border-rule)",
-                        color: "var(--text-primary)",
-                      }}
+                      className="ops-transition ops-touch-target ops-btn-secondary rounded-[6px] px-3 py-1.5 text-[13px] font-medium"
                     >
                       Run Golden Evals
                     </button>
@@ -352,14 +423,13 @@ export default function CommandCenterPage() {
         />
       )}
 
-      <div className={activeTab === "simulator" ? "" : "hidden"}>
-        <CallSimulator
-          onCallStarted={(sid) => {
-            setSelectedCallSid(sid);
-            void refreshAll();
-          }}
-        />
-      </div>
+      <main
+        id={activeTab === "simulator" ? "main-content" : undefined}
+        tabIndex={activeTab === "simulator" ? -1 : undefined}
+        hidden={activeTab !== "simulator"}
+      >
+        <CallSimulator onCallStarted={handleSimulatorCallStarted} />
+      </main>
 
       {activeTab === "evals" && (
         <EvalLab

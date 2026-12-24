@@ -1,5 +1,6 @@
 "use client";
 
+import { memo } from "react";
 import { AlertOctagon, Clock, Scissors, ShieldX, Wrench } from "lucide-react";
 import type { TurnRecord } from "@/lib/types";
 
@@ -9,7 +10,7 @@ interface TranscriptStreamProps {
   warnMs?: number;
 }
 
-export function TranscriptStream({
+export const TranscriptStream = memo(function TranscriptStream({
   turns,
   budgetMs = 500,
   warnMs = 700,
@@ -142,4 +143,4 @@ export function TranscriptStream({
       </ol>
     </div>
   );
-}
+});
