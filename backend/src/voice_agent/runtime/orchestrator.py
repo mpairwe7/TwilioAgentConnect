@@ -90,6 +90,7 @@ class TurnOrchestrator:
         self.active_turn_id = 0
         self._active_task: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
+        self._persist_lock = asyncio.Lock()
         self._dtmf_buffer: list[str] = []
         self._history: list[dict[str, str]] = []
         self._executed_actions: list[str] = []
@@ -99,8 +100,13 @@ class TurnOrchestrator:
         self._closed = False
         self._handoff_sent = False
         self._handoff_in_progress = False
+        self._handoff_done: asyncio.Event | None = None
         self._pending_handoff_id: str | None = None
         self._pending_handoff_packet: HandoffPacket | None = None
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     def _is_terminal_or_handoff(self) -> bool:
         return self._closed or self._handoff_sent or self._handoff_in_progress
@@ -126,41 +132,48 @@ class TurnOrchestrator:
     async def _persist_call_state(self, *, ended: bool = False) -> None:
         if not self.call_sid:
             return
-        avg_ttft = (
-            round(sum(self._ttft_samples) / len(self._ttft_samples), 2)
-            if self._ttft_samples
-            else None
-        )
-        last_ttft = round(self._ttft_samples[-1], 2) if self._ttft_samples else None
-        ended_at = datetime.now(UTC).isoformat().replace("+00:00", "Z") if ended else None
-        record = {
-            "call_sid": self.call_sid,
-            "session_id": self.session_id,
-            "caller_phone": self.caller_phone,
-            "caller_masked": self.caller_masked,
-            "customer_id": self.customer["customer_id"] if self.customer else None,
-            "customer_name": self.customer["full_name"] if self.customer else None,
-            "stage": self.guardrails.state.stage.value,
-            "status": self._status,
-            "guardrail": self.guardrails.state.model_dump(),
-            "avg_ttft_ms": avg_ttft,
-            "last_ttft_ms": last_ttft,
-            "ended_at": ended_at,
-        }
-        await self._hot_state.save_session(
-            self.call_sid,
-            {
+        async with self._persist_lock:
+            if not ended and self._is_terminal_or_handoff():
+                return
+            avg_ttft = (
+                round(sum(self._ttft_samples) / len(self._ttft_samples), 2)
+                if self._ttft_samples
+                else None
+            )
+            last_ttft = round(self._ttft_samples[-1], 2) if self._ttft_samples else None
+            ended_at = datetime.now(UTC).isoformat().replace("+00:00", "Z") if ended else None
+            record = {
                 "call_sid": self.call_sid,
-                "stage": record["stage"],
+                "session_id": self.session_id,
+                "caller_phone": self.caller_phone,
+                "caller_masked": self.caller_masked,
+                "customer_id": self.customer["customer_id"] if self.customer else None,
+                "customer_name": self.customer["full_name"] if self.customer else None,
+                "stage": self.guardrails.state.stage.value,
                 "status": self._status,
-                "identity_verified": self.guardrails.state.identity_verified,
-                "dtmf_buffer_len": len(self._dtmf_buffer),
                 "guardrail": self.guardrails.state.model_dump(),
-                "executed_actions": list(self._executed_actions),
-            },
-            ttl_seconds=self._settings.session_ttl_seconds,
-        )
-        await self._durable.upsert_call(record)
+                "avg_ttft_ms": avg_ttft,
+                "last_ttft_ms": last_ttft,
+                "ended_at": ended_at,
+            }
+            if ended:
+                await self._durable.upsert_call(record)
+                await self._hot_state.delete_session(self.call_sid)
+            else:
+                await self._hot_state.save_session(
+                    self.call_sid,
+                    {
+                        "call_sid": self.call_sid,
+                        "stage": record["stage"],
+                        "status": self._status,
+                        "identity_verified": self.guardrails.state.identity_verified,
+                        "dtmf_buffer_len": len(self._dtmf_buffer),
+                        "guardrail": self.guardrails.state.model_dump(),
+                        "executed_actions": list(self._executed_actions),
+                    },
+                    ttl_seconds=self._settings.session_ttl_seconds,
+                )
+                await self._durable.upsert_call(record)
         public_record = {k: v for k, v in record.items() if k != "caller_phone"}
         await self._ops.publish("call_updated", public_record)
 
@@ -835,9 +848,13 @@ class TurnOrchestrator:
         await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
 
     async def trigger_warm_handoff(self, reason_code: str, urgency: str = "HIGH") -> None:
-        if self._handoff_sent or self._handoff_in_progress or self._closed or not self.call_sid:
+        if self._handoff_in_progress and self._handoff_done is not None:
+            await self._handoff_done.wait()
+            return
+        if self._handoff_sent or self._closed or not self.call_sid:
             return
         self._handoff_in_progress = True
+        self._handoff_done = asyncio.Event()
         try:
             await self.cancel_active_turn()
             self.guardrails.request_handoff(reason_code, "")
@@ -878,12 +895,16 @@ class TurnOrchestrator:
                 await self._persist_call_state(ended=True)
             finally:
                 try:
-                    await self._hot_state.delete_session(self.call_sid)
+                    async with self._persist_lock:
+                        await self._hot_state.delete_session(self.call_sid)
                 finally:
                     self._closed = True
         finally:
+            done_event = self._handoff_done
             if not self._handoff_sent:
                 self._handoff_in_progress = False
+            if done_event is not None:
+                done_event.set()
 
     async def close(self, *, terminal: bool = True) -> None:
         if self._closed:

@@ -9,6 +9,7 @@ import { HandoffDesk } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
 import { TopBar } from "@/components/TopBar";
 import { TranscriptStream } from "@/components/TranscriptStream";
+import CommandCenterPage from "@/app/page";
 import type { CallDetail, EvalRunReport, EvalScenarioMeta, HandoffRecord } from "@/lib/types";
 
 const MOCK_CALL: CallDetail = {
@@ -438,7 +439,7 @@ describe("Aegis Voice Command Center components", () => {
         onToggleDrain={vi.fn()}
       />,
     );
-    expect(screen.getByRole("button", { name: "Drain node" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: /draining/i })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -559,5 +560,175 @@ describe("Aegis Voice Command Center components", () => {
     });
     expect(writeText).toHaveBeenCalledWith("aegis-handoff-HO-TEST1234");
     expect(await screen.findByText("Copied")).toBeInTheDocument();
+  });
+
+  it("gates console behind Operator Sign-In when auth is required and loads after sign-in", async () => {
+    let authed = false;
+    const sockets: Array<{
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    class MockWS {
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      close = vi.fn();
+      constructor() {
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWS);
+    let evalCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/ops-auth" && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({ authenticated: authed, auth_required: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops-auth" && init?.method === "POST") {
+        authed = true;
+        return new Response(
+          JSON.stringify({ authenticated: true, auth_required: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops-auth" && init?.method === "DELETE") {
+        authed = false;
+        return new Response(
+          JSON.stringify({ authenticated: false, auth_required: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops/system/status") {
+        return new Response(
+          JSON.stringify({
+            service: "aegis-voice",
+            region: "us1",
+            tac_sdk_version: "2.8.0",
+            tac_mode: "simulator",
+            twilio_configured: false,
+            stt_provider: "deepgram",
+            stt_fallback_provider: "google",
+            tts_provider: "elevenlabs",
+            tts_voice: "Jessica-flash_v2_5",
+            llm_provider: "mock",
+            hot_state_backend: "in_memory",
+            durable_backend: "sqlite",
+            active_calls: 0,
+            total_calls: 1,
+            queued_handoffs: 0,
+            draining: false,
+            p50_ttft_ms: 12,
+            p95_ttft_ms: 40,
+            ttft_budget_ms: 500,
+            ttft_warn_ms: 700,
+            tool_filler_delay_ms: 450,
+            tool_timeout_ms: 1800,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/api/ops/calls?")) {
+        return new Response(JSON.stringify({ calls: [] }), { status: 200 });
+      }
+      if (url === "/api/ops/calls") {
+        return new Response(JSON.stringify({ calls: [MOCK_CALL] }), { status: 200 });
+      }
+      if (url === "/api/ops/calls/CA_UI_1") {
+        return new Response(JSON.stringify(MOCK_CALL), { status: 200 });
+      }
+      if (url === "/api/ops/handoffs") {
+        return new Response(JSON.stringify({ handoffs: [] }), { status: 200 });
+      }
+      if (url === "/api/ops/evals/scenarios") {
+        return new Response(JSON.stringify({ scenarios: [MOCK_SCENARIO] }), { status: 200 });
+      }
+      if (url === "/api/ops/evals/runs") {
+        return new Response(JSON.stringify({ runs: [MOCK_RUN] }), { status: 200 });
+      }
+      if (url === "/api/ops/evals/run") {
+        evalCount += 1;
+        return new Response(
+          JSON.stringify({ ...MOCK_RUN, run_id: `EVAL-R${evalCount}`, passed: 6, total: 6 }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops/ops/ws-ticket") {
+        return new Response(JSON.stringify({ ticket: "tok-1", expires_in: 30 }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await act(async () => {
+        render(<CommandCenterPage />);
+      });
+      expect(await screen.findByRole("heading", { name: "Operator Sign-In" })).toBeInTheDocument();
+      expect(fetchMock.mock.calls.some(([u]) => String(u).startsWith("/api/ops/"))).toBe(false);
+
+      fireEvent.change(screen.getByLabelText("Operator token"), {
+        target: { value: "local-compose-change-me" },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      });
+
+      expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
+      await vi.waitFor(() =>
+        expect(fetchMock.mock.calls.some(([u]) => String(u) === "/api/ops/handoffs")).toBe(true),
+      );
+      await vi.waitFor(() => expect(sockets.length).toBe(1));
+
+      const handoffCallsBeforeReconnect = fetchMock.mock.calls.filter(
+        ([u]) => String(u) === "/api/ops/handoffs",
+      ).length;
+      await act(async () => {
+        sockets[0].onclose?.();
+      });
+      expect(
+        await screen.findByText("Telemetry feed disconnected; reconnecting."),
+      ).toBeInTheDocument();
+      await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 2500 });
+      await vi.waitFor(() =>
+        expect(
+          fetchMock.mock.calls.filter(([u]) => String(u) === "/api/ops/handoffs").length,
+        ).toBeGreaterThan(handoffCallsBeforeReconnect),
+      );
+      expect(
+        await screen.findByText("Live telemetry feed connected and synchronized."),
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /eval lab/i }));
+      const runBtn = await screen.findByRole("button", { name: /run full eval suite/i });
+      await act(async () => {
+        fireEvent.click(runBtn);
+      });
+      expect(
+        await screen.findByText("Evaluation run EVAL-R1 finished: 6 of 6 passed."),
+      ).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(runBtn);
+      });
+      expect(
+        await screen.findByText("Evaluation run EVAL-R2 finished: 6 of 6 passed."),
+      ).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      });
+      expect(await screen.findByRole("heading", { name: "Operator Sign-In" })).toBeInTheDocument();
+      expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -67,7 +67,7 @@ export const CallRoster = memo(function CallRoster({
 }: CallRosterProps) {
   return (
     <aside
-      className="flex max-h-[38dvh] w-full shrink-0 flex-col border-b lg:h-[calc(100dvh-52px)] lg:max-h-none lg:w-[280px] lg:border-r lg:border-b-0"
+      className="flex w-full shrink-0 flex-col border-b lg:h-[calc(100dvh-52px)] lg:w-[280px] lg:border-r lg:border-b-0"
       style={{
         backgroundColor: "var(--bg-rail)",
         borderColor: "var(--border-rule)",
@@ -113,7 +113,10 @@ export const CallRoster = memo(function CallRoster({
         })}
       </div>
 
-      <div className="flex-1 overflow-y-auto border-t" style={{ borderColor: "var(--border-rule)" }}>
+      <div
+        className="max-h-[38dvh] flex-1 overflow-y-auto border-t lg:max-h-none"
+        style={{ borderColor: "var(--border-rule)" }}
+      >
         {loading ? (
           <div className="space-y-2 p-3" aria-busy="true" aria-label="Loading calls">
             {[0, 1, 2].map((key) => (

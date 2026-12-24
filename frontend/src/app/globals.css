@@ -75,6 +75,8 @@
   --danger: var(--p-crimson-700);
   --danger-tint: var(--p-crimson-50);
   --danger-border: var(--p-crimson-200);
+  --danger-active-bg: #fee2e2;
+  --danger-active-text: var(--p-crimson-800);
 
   --ring-focus: var(--p-cobalt-700);
   --ops-radius-md: 6px;
@@ -110,6 +112,8 @@
   --danger: var(--p-crimson-400);
   --danger-tint: var(--p-crimson-950);
   --danger-border: var(--p-crimson-800);
+  --danger-active-bg: #450a0a;
+  --danger-active-text: #fca5a5;
 
   --ring-focus: var(--p-cobalt-400);
 }
@@ -241,7 +245,8 @@ textarea {
 }
 
 .ops-btn-danger:active:not(:disabled) {
-  background-color: var(--danger-border);
+  background-color: var(--danger-active-bg);
+  color: var(--danger-active-text);
 }
 
 .ops-row-btn:active:not(:disabled) {

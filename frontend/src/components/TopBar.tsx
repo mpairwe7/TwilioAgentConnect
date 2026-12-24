@@ -26,6 +26,8 @@ interface TopBarProps {
   onToggleTheme: () => void;
   drainBusy: boolean;
   onToggleDrain: () => void;
+  showSignOut?: boolean;
+  onSignOut?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string; shortLabel: string; icon: typeof Activity }> = [
@@ -45,6 +47,8 @@ export function TopBar({
   onToggleTheme,
   drainBusy,
   onToggleDrain,
+  showSignOut = false,
+  onSignOut,
 }: TopBarProps) {
   const draining = status?.draining ?? false;
 
@@ -162,7 +166,6 @@ export function TopBar({
             <button
               type="button"
               disabled={drainBusy || !status}
-              aria-label="Drain node"
               aria-pressed={draining}
               onClick={onToggleDrain}
               className={`ops-transition ops-touch-target inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 ${
@@ -175,6 +178,16 @@ export function TopBar({
               </span>
               <span className="sm:hidden">{draining ? "Draining" : "Drain"}</span>
             </button>
+
+            {showSignOut && onSignOut && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="ops-transition ops-touch-target ops-btn-secondary inline-flex items-center rounded-[6px] px-2.5 py-1 text-[12px] font-medium whitespace-nowrap"
+              >
+                Sign out
+              </button>
+            )}
 
             <button
               type="button"

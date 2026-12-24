@@ -1,5 +1,10 @@
-import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import {
+  getOperatorKey,
+  isAuthMisconfigured,
+  isCallerAuthorized,
+  isSameOriginPost,
+} from "@/lib/ops-auth";
 
 function getBackendBase(): string {
   return (
@@ -26,49 +31,21 @@ const ALLOWED_POST_ROUTES = [
   /^ops\/ws-ticket$/,
 ];
 
-function safeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
-}
-
-function isCallerAuthorized(request: NextRequest): boolean {
-  const operatorKey = process.env.OPERATOR_API_KEY?.trim() || "";
-  if (!operatorKey) return true;
-  if (process.env.OPS_PROXY_TRUST_UPSTREAM_AUTH === "true") return true;
-  const expected = process.env.CONSOLE_AUTH_TOKEN?.trim() || operatorKey;
-  const authHeader = request.headers.get("authorization") || "";
-  if (authHeader.startsWith("Bearer ")) {
-    const token = authHeader.slice("Bearer ".length).trim();
-    if (token && safeEquals(token, expected)) return true;
-  }
-  const cookieToken = request.cookies.get("aegis_ops_session")?.value || "";
-  if (cookieToken && safeEquals(cookieToken, expected)) return true;
-  return false;
-}
-
 function isAllowedRoute(method: string, joinedPath: string): boolean {
   const patterns = method === "GET" ? ALLOWED_GET_ROUTES : ALLOWED_POST_ROUTES;
   return patterns.some((re) => re.test(joinedPath));
-}
-
-function isSameOriginPost(request: NextRequest): boolean {
-  const origin = request.headers.get("origin");
-  if (!origin) return false;
-  try {
-    const originHost = new URL(origin).host;
-    const expectedHost = request.headers.get("host") || request.nextUrl.host;
-    return originHost === expectedHost;
-  } catch {
-    return false;
-  }
 }
 
 async function proxyRequest(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
 ): Promise<NextResponse> {
+  if (isAuthMisconfigured()) {
+    return NextResponse.json(
+      { detail: "Operator authentication is not configured." },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   if (!isCallerAuthorized(request)) {
     return NextResponse.json(
       { detail: "Operator authentication required." },
@@ -101,7 +78,7 @@ async function proxyRequest(
   if (contentType) {
     headers.set("Content-Type", contentType);
   }
-  const operatorKey = process.env.OPERATOR_API_KEY?.trim() || "";
+  const operatorKey = getOperatorKey();
   if (operatorKey) {
     headers.set("X-API-Key", operatorKey);
   }
@@ -126,7 +103,7 @@ async function proxyRequest(
     const text = await upstream.text();
     const responseHeaders = new Headers({
       "Cache-Control": "no-store",
-      "Content-Type": "application/json",
+      "Content-Type": upstream.headers.get("content-type") || "application/json",
     });
     return new NextResponse(text, {
       status: upstream.status,

@@ -2,11 +2,12 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import signal
 import threading
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import structlog
@@ -16,6 +17,7 @@ from fastapi.responses import JSONResponse
 
 from voice_agent.api.routes import router as api_router
 from voice_agent.config import Settings
+from voice_agent.guardrails.fsm import GuardrailState
 from voice_agent.handoff.manager import HandoffManager
 from voice_agent.llm.provider import create_llm_provider
 from voice_agent.memory.conversation_memory import create_memory_client
@@ -33,6 +35,7 @@ from voice_agent.protocol import (
 )
 from voice_agent.runtime.drain import DrainController
 from voice_agent.runtime.orchestrator import TurnOrchestrator
+from voice_agent.security.redaction import PIIRedactor
 from voice_agent.security.twilio_auth import verify_twilio_request, verify_twilio_websocket
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.stores.durable import create_durable_store
@@ -185,9 +188,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         drain: DrainController = request.app.state.drain
         if drain.is_draining:
             form = await request.form()
-            drain_id = str(form.get("CallSid") or f"drain-{uuid.uuid4().hex[:8]}")
+            raw_sid = form.get("CallSid")
+            call_sid = (
+                raw_sid
+                if isinstance(raw_sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", raw_sid)
+                else f"drain-{uuid.uuid4().hex[:8]}"
+            )
+            raw_from = form.get("From")
+            from_number = raw_from if isinstance(raw_from, str) else ""
+            caller_masked = (
+                PIIRedactor.redact_phone(from_number) if from_number else "Unknown Caller"
+            )
+            try:
+                await request.app.state.handoff_manager.initiate_handoff(
+                    call_sid=call_sid,
+                    reason_code="drain_deadline",
+                    caller_masked=caller_masked,
+                    customer_name="Unidentified Caller",
+                    guardrail=GuardrailState(),
+                    memory_entries=[],
+                    executed_actions=[],
+                    recent_turns=[],
+                    urgency="HIGH",
+                    handoff_id=call_sid,
+                    preserve_existing=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "drain_twiml_handoff_register_failed",
+                    call_sid=call_sid,
+                    error=str(exc),
+                )
             fallback_xml = HandoffManager.build_conference_twiml(
-                json.dumps({"handoff_id": drain_id})
+                json.dumps({"handoff_id": call_sid})
             )
             return Response(content=fallback_xml, media_type="application/xml")
         twiml_xml = request.app.state.tac_integration.build_conversation_relay_twiml()
@@ -218,13 +251,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await websocket.close(code=1008)
                 return
         ops_bus: OpsEventBus = websocket.app.state.ops_bus
-        await ops_bus.connect(websocket)
+        evicted = await ops_bus.connect(websocket)
+        evict_task = asyncio.create_task(evicted.wait())
+        receive_task: asyncio.Task[str] | None = None
         try:
-            while True:
-                await websocket.receive_text()
+            while not evicted.is_set():
+                receive_task = asyncio.create_task(websocket.receive_text())
+                done, _ = await asyncio.wait(
+                    (receive_task, evict_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if receive_task in done:
+                    completed_receive = receive_task
+                    receive_task = None
+                    completed_receive.result()
+                if evict_task in done:
+                    break
         except WebSocketDisconnect:
             pass
         finally:
+            for task in (receive_task, evict_task):
+                if task is None:
+                    continue
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError, WebSocketDisconnect, Exception):
+                        await task
+                elif not task.cancelled():
+                    with suppress(Exception):
+                        task.exception()
             await ops_bus.disconnect(websocket)
 
     @app.websocket("/ws/conversation-relay")
@@ -253,9 +308,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
         registered_sid: str | None = f"pending:{uuid.uuid4().hex[:8]}"
+        setup_in_progress = False
+        setup_done = asyncio.Event()
+        pending_drain_reason: str | None = None
+        closing = False
 
         async def _on_handoff(reason_code: str) -> None:
-            await orchestrator.trigger_warm_handoff(reason_code)
+            nonlocal pending_drain_reason
+            pending_drain_reason = reason_code
+            if not setup_in_progress and not setup_done.is_set():
+                with suppress(Exception):
+                    await websocket.close(code=1001)
+                return
+            if setup_in_progress:
+                await setup_done.wait()
+            if not closing and orchestrator.call_sid and not orchestrator.is_closed:
+                await orchestrator.trigger_warm_handoff(reason_code)
 
         registered_handler: Callable[[str], Awaitable[None]] = _on_handoff
         state.drain.register(registered_sid, registered_handler)
@@ -278,14 +346,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 event = parse_inbound_event(payload)
 
                 if isinstance(event, SetupEvent):
+                    if pending_drain_reason is not None or closing:
+                        break
                     prev_sid = registered_sid
-                    await orchestrator.handle_setup(event)
-                    state.drain.register(event.call_sid, registered_handler)
-                    if prev_sid and prev_sid != event.call_sid:
-                        state.drain.unregister(prev_sid, registered_handler)
-                    registered_sid = event.call_sid
-                    if state.drain.is_draining:
-                        await orchestrator.trigger_warm_handoff("drain_deadline")
+                    setup_done.clear()
+                    setup_in_progress = True
+                    try:
+                        await orchestrator.handle_setup(event)
+                    finally:
+                        setup_in_progress = False
+                        setup_done.set()
+                    if not closing and not orchestrator.is_closed:
+                        state.drain.register(event.call_sid, registered_handler)
+                        if prev_sid and prev_sid != event.call_sid:
+                            state.drain.unregister(prev_sid, registered_handler)
+                        registered_sid = event.call_sid
+                        if state.drain.is_draining or pending_drain_reason is not None:
+                            await orchestrator.trigger_warm_handoff(
+                                pending_drain_reason or "drain_deadline"
+                            )
                 elif isinstance(event, PromptEvent):
                     await orchestrator.handle_prompt(event)
                 elif isinstance(event, InterruptEvent):
@@ -299,12 +378,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 elif isinstance(event, ErrorEvent):
                     await orchestrator.handle_error(event)
         except (WebSocketDisconnect, asyncio.CancelledError):
+            closing = True
             disconnected_abruptly = True
         except Exception as exc:
             logger.warning("relay_ws_error", call_sid=orchestrator.call_sid, error=str(exc))
             if orchestrator.call_sid:
                 await orchestrator.trigger_warm_handoff("runtime_error", urgency="HIGH")
         finally:
+            closing = True
             if registered_sid:
                 state.drain.unregister(registered_sid, registered_handler)
             await orchestrator.close(terminal=not disconnected_abruptly)

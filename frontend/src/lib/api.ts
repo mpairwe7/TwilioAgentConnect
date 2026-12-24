@@ -20,6 +20,16 @@ export function toWsUrl(path: string): string {
   return `${base}${path}`;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const proxyPath = `/api/ops${path.replace(/^\/api/, "")}`;
   const res = await fetch(proxyPath, {
@@ -32,12 +42,37 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`${res.status}: ${detail || res.statusText}`);
+    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+async function fetchAuthJson<T>(init?: RequestInit): Promise<T> {
+  const res = await fetch("/api/ops-auth", {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => res.statusText);
+    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
   }
   return (await res.json()) as T;
 }
 
 export const api = {
+  getOpsAuthStatus: () =>
+    fetchAuthJson<{ authenticated: boolean; auth_required: boolean }>({ method: "GET" }),
+  signInOps: (token: string) =>
+    fetchAuthJson<{ authenticated: boolean; auth_required: boolean }>({
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  signOutOps: () =>
+    fetchAuthJson<{ authenticated: boolean; auth_required: boolean }>({ method: "DELETE" }),
   getStatus: () => fetchJson<SystemStatus>("/api/system/status"),
   listCalls: (statusFilter?: string) => {
     const qs =
@@ -78,14 +113,24 @@ export const api = {
     }),
 };
 
-export function useOpsStream(onEvent: (event: OpsEvent) => void): {
+export function useOpsStream(
+  onEvent: (event: OpsEvent) => void,
+  options?: { enabled?: boolean; onAuthRequired?: () => void },
+): {
   connected: boolean;
 } {
+  const enabled = options?.enabled ?? true;
   const [connected, setConnected] = useState(false);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
+  const onAuthRequiredRef = useRef(options?.onAuthRequired);
+  onAuthRequiredRef.current = options?.onAuthRequired;
 
   useEffect(() => {
+    if (!enabled) {
+      setConnected(false);
+      return;
+    }
     let active = true;
     let attempt = 0;
     let socket: WebSocket | null = null;
@@ -108,7 +153,13 @@ export function useOpsStream(onEvent: (event: OpsEvent) => void): {
         const res = await api.createOpsWsTicket();
         if (!active) return;
         ticket = res.ticket || "";
-      } catch {
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setConnected(false);
+          onAuthRequiredRef.current?.();
+          return;
+        }
         scheduleReconnect();
         return;
       }
@@ -147,7 +198,7 @@ export function useOpsStream(onEvent: (event: OpsEvent) => void): {
       if (timer) clearTimeout(timer);
       socket?.close();
     };
-  }, []);
+  }, [enabled]);
 
   return { connected };
 }

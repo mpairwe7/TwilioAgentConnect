@@ -435,6 +435,8 @@ class DurableStore(Protocol):
 
     async def save_handoff(self, handoff: dict[str, Any]) -> None: ...
 
+    async def save_handoff_if_absent(self, handoff: dict[str, Any]) -> bool: ...
+
     async def update_handoff_status(
         self,
         handoff_id: str,
@@ -875,6 +877,32 @@ class SQLiteDurableStore:
             ),
         )
         await conn.commit()
+
+    async def save_handoff_if_absent(self, handoff: dict[str, Any]) -> bool:
+        conn = await self._get_conn()
+        now = _utcnow_iso()
+        cursor = await conn.execute(
+            """
+            INSERT INTO handoffs (
+                handoff_id, call_sid, reason_code, urgency, status, claimed_by,
+                packet_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(handoff_id) DO NOTHING
+            """,
+            (
+                handoff["handoff_id"],
+                handoff["call_sid"],
+                handoff["reason_code"],
+                handoff["urgency"],
+                handoff["status"],
+                handoff.get("claimed_by"),
+                json.dumps(handoff["packet"]),
+                handoff.get("created_at", now),
+                now,
+            ),
+        )
+        await conn.commit()
+        return bool(cursor.rowcount and cursor.rowcount > 0)
 
     async def update_handoff_status(
         self,
@@ -1340,6 +1368,31 @@ class PostgresDurableStore:
                 handoff.get("created_at", now),
                 now,
             )
+
+    async def save_handoff_if_absent(self, handoff: dict[str, Any]) -> bool:
+        pool = await self._get_pool()
+        now = _utcnow_iso()
+        async with pool.acquire() as conn:
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO handoffs (
+                    handoff_id, call_sid, reason_code, urgency, status, claimed_by,
+                    packet_json, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                ON CONFLICT(handoff_id) DO NOTHING
+                RETURNING handoff_id
+                """,
+                handoff["handoff_id"],
+                handoff["call_sid"],
+                handoff["reason_code"],
+                handoff["urgency"],
+                handoff["status"],
+                handoff.get("claimed_by"),
+                json.dumps(handoff["packet"]),
+                handoff.get("created_at", now),
+                now,
+            )
+            return inserted is not None
 
     async def update_handoff_status(
         self,

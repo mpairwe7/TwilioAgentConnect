@@ -17,7 +17,7 @@ export const viewport: Viewport = {
   ],
 };
 
-const THEME_INIT_SCRIPT = `(function(){try{var k='aegis-theme';var s=localStorage.getItem(k);var t=(s==='dark'||s==='light')?s:(window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.dataset.theme=t;}catch(e){}})();`;
+const THEME_INIT_SCRIPT = `(function(){var s=null;try{s=localStorage.getItem('aegis-theme');}catch(e){}var t=(s==='dark'||s==='light')?s:'light';if(t!=='dark'&&s!=='light'){try{if(window.matchMedia('(prefers-color-scheme: dark)').matches){t='dark';}}catch(e){}}document.documentElement.dataset.theme=t;var c=t==='dark'?'#0e1117':'#f7f8fa';var metas=document.querySelectorAll('meta[name="theme-color"]');if(metas.length>0){for(var i=0;i<metas.length;i++){metas[i].setAttribute('content',c);}}else if(document.head){var m=document.createElement('meta');m.name='theme-color';m.content=c;document.head.appendChild(m);}})();`;
 
 export default function RootLayout({
   children,

@@ -22,7 +22,8 @@ class SubscriberSocket(Protocol):
 
 class OpsEventBus:
     def __init__(self, send_timeout_seconds: float = 0.5, redis_url: str = "") -> None:
-        self._subscribers: set[SubscriberSocket] = set()
+        self._subscribers: dict[SubscriberSocket, asyncio.Event] = {}
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
         self._send_timeout = send_timeout_seconds
         self._redis_url = redis_url.strip()
@@ -50,7 +51,11 @@ class OpsEventBus:
         self._listener_task = asyncio.create_task(self._listen_loop())
 
     async def close(self) -> None:
-        self._closing = True
+        async with self._lock:
+            self._closing = True
+            for evicted in self._subscribers.values():
+                evicted.set()
+            self._subscribers.clear()
         task = self._listener_task
         self._listener_task = None
         if task is not None:
@@ -66,6 +71,12 @@ class OpsEventBus:
             with suppress(RedisError, OSError):
                 await self._redis.aclose()
             self._redis = None
+        if self._cleanup_tasks:
+            pending = list(self._cleanup_tasks)
+            for cleanup_task in pending:
+                cleanup_task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._cleanup_tasks.clear()
 
     async def _listen_loop(self) -> None:
         delay = 0.25
@@ -101,14 +112,16 @@ class OpsEventBus:
         if isinstance(message, dict):
             await self._deliver_local(message)
 
-    async def connect(self, websocket: SubscriberSocket) -> None:
+    async def connect(self, websocket: SubscriberSocket) -> asyncio.Event:
         await websocket.accept()
+        evicted = asyncio.Event()
         async with self._lock:
-            self._subscribers.add(websocket)
+            self._subscribers[websocket] = evicted
+        return evicted
 
     async def disconnect(self, websocket: SubscriberSocket) -> None:
         async with self._lock:
-            self._subscribers.discard(websocket)
+            self._subscribers.pop(websocket, None)
 
     async def _send_bounded(self, ws: SubscriberSocket, message: dict[str, Any]) -> bool:
         try:
@@ -121,9 +134,15 @@ class OpsEventBus:
         with suppress(Exception):
             await asyncio.wait_for(ws.close(code=1011), timeout=self._send_timeout)
 
+    async def _close_stale(self, sockets: list[SubscriberSocket]) -> None:
+        await asyncio.gather(
+            *(self._close_bounded(ws) for ws in sockets),
+            return_exceptions=False,
+        )
+
     async def _deliver_local(self, message: dict[str, Any]) -> None:
         async with self._lock:
-            targets = list(self._subscribers)
+            targets = list(self._subscribers.keys())
         if not targets:
             return
         results = await asyncio.gather(
@@ -132,13 +151,20 @@ class OpsEventBus:
         )
         stale = [ws for ws, ok in zip(targets, results, strict=True) if not ok]
         if stale:
+            evicted_sockets: list[SubscriberSocket] = []
             async with self._lock:
                 for ws in stale:
-                    self._subscribers.discard(ws)
-            await asyncio.gather(
-                *(self._close_bounded(ws) for ws in stale),
-                return_exceptions=False,
-            )
+                    evicted = self._subscribers.pop(ws, None)
+                    if evicted is not None:
+                        evicted.set()
+                        evicted_sockets.append(ws)
+                closing = self._closing
+            if not evicted_sockets or closing:
+                return
+            cleanup_task = asyncio.create_task(self._close_stale(evicted_sockets))
+            self._cleanup_tasks.add(cleanup_task)
+            cleanup_task.add_done_callback(self._cleanup_tasks.discard)
+            await asyncio.shield(cleanup_task)
 
     async def publish(self, event_type: str, payload: dict[str, Any]) -> None:
         message = {
