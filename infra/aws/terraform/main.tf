@@ -247,18 +247,18 @@ resource "aws_db_subnet_group" "postgres" {
 }
 
 resource "aws_db_instance" "postgres" {
-  identifier             = "${var.project_name}-pg"
-  engine                 = "postgres"
-  engine_version         = "17"
-  instance_class         = "db.t4g.medium"
-  allocated_storage      = 50
-  multi_az               = true
-  storage_encrypted      = true
-  db_name                = "aegis_voice"
-  username               = "aegis"
-  password               = var.db_password
-  db_subnet_group_name   = aws_db_subnet_group.postgres.name
-  vpc_security_group_ids = [aws_security_group.data.id]
+  identifier                = "${var.project_name}-pg"
+  engine                    = "postgres"
+  engine_version            = "17"
+  instance_class            = "db.t4g.medium"
+  allocated_storage         = 50
+  multi_az                  = true
+  storage_encrypted         = true
+  db_name                   = "aegis_voice"
+  username                  = "aegis"
+  password                  = var.db_password
+  db_subnet_group_name      = aws_db_subnet_group.postgres.name
+  vpc_security_group_ids    = [aws_security_group.data.id]
   skip_final_snapshot       = false
   final_snapshot_identifier = "${var.project_name}-pg-final-snapshot"
   tags                      = local.tags
