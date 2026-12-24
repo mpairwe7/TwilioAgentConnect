@@ -10,6 +10,7 @@ import type {
   OpsEvent,
   RelayWireFrame,
   SystemStatus,
+  TwimlPreview,
 } from "./types";
 
 export const API_BASE =
@@ -74,6 +75,7 @@ export const api = {
   signOutOps: () =>
     fetchAuthJson<{ authenticated: boolean; auth_required: boolean }>({ method: "DELETE" }),
   getStatus: () => fetchJson<SystemStatus>("/api/system/status"),
+  getTwimlPreview: () => fetchJson<TwimlPreview>("/api/system/twiml-preview"),
   listCalls: (statusFilter?: string) => {
     const qs =
       statusFilter && statusFilter !== "ALL"
@@ -217,7 +219,10 @@ export interface StartCallConfig {
   customParameters?: Record<string, unknown>;
 }
 
-export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
+export function useRelaySimulator(
+  onCallStarted?: (callSid: string) => void,
+  options?: { onAssistantClause?: (clause: string) => void },
+) {
   const socketRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
   const [streaming, setStreaming] = useState(false);
@@ -228,8 +233,11 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   const [error, setError] = useState<string | null>(null);
   const [handoffData, setHandoffData] = useState<string | null>(null);
   const assistantTextRef = useRef("");
+  const spokenBufferRef = useRef("");
   const streamingRef = useRef(false);
   const canInterruptRef = useRef(false);
+  const onAssistantClauseRef = useRef(options?.onAssistantClause);
+  onAssistantClauseRef.current = options?.onAssistantClause;
 
   const updateStreaming = useCallback((value: boolean) => {
     streamingRef.current = value;
@@ -259,6 +267,8 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   const disconnect = useCallback(() => {
     socketRef.current?.close();
     socketRef.current = null;
+    assistantTextRef.current = "";
+    spokenBufferRef.current = "";
     setConnected(false);
     updateStreaming(false);
     updateCanInterrupt(false);
@@ -274,6 +284,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       setFrames([]);
       setHandoffData(null);
       assistantTextRef.current = "";
+      spokenBufferRef.current = "";
 
       const sid = `CA_SIM_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
       const sessionId = `SES_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
@@ -317,6 +328,14 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
           updateStreaming(!last);
           if (token) {
             assistantTextRef.current += token;
+            spokenBufferRef.current += token;
+            while (true) {
+              const clauseMatch = /^(.*?[.!?]\s+)/s.exec(spokenBufferRef.current);
+              if (!clauseMatch) break;
+              const clause = clauseMatch[1].trim();
+              spokenBufferRef.current = spokenBufferRef.current.slice(clauseMatch[1].length);
+              if (clause) onAssistantClauseRef.current?.(clause);
+            }
             const textSnapshot = assistantTextRef.current;
             updateCanInterrupt(!last);
             setMessages((prev) => {
@@ -345,12 +364,28 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
             });
           }
           if (last) {
+            const remainder = spokenBufferRef.current.trim();
+            if (remainder) {
+              onAssistantClauseRef.current?.(remainder);
+            }
+            spokenBufferRef.current = "";
             assistantTextRef.current = "";
             updateCanInterrupt(false);
           }
+        } else if (type === "language") {
+          const langCode = String(payload.language ?? "");
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `lang_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+              role: "system",
+              text: `Active relay language switched to ${langCode}.`,
+            },
+          ]);
         } else if (type === "end") {
           const rawHandoff = String(payload.handoffData ?? "{}");
           setHandoffData(rawHandoff);
+          spokenBufferRef.current = "";
           updateStreaming(false);
           updateCanInterrupt(false);
           setMessages((prev) => [
@@ -381,21 +416,44 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
   );
 
   const sendPrompt = useCallback(
-    (text: string) => {
+    (text: string, lang = "en-US") => {
       const trimmed = text.trim();
       if (!trimmed || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
       assistantTextRef.current = "";
+      spokenBufferRef.current = "";
       updateCanInterrupt(false);
-      const payload = { type: "prompt", voicePrompt: trimmed, lang: "en-US", last: true };
+      const payload = { type: "prompt", voicePrompt: trimmed, lang, last: true };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "prompt", payload);
       updateStreaming(true);
       setMessages((prev) => [
         ...prev,
-        { id: `u_${Date.now()}`, role: "user", text: trimmed },
+        { id: `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`, role: "user", text: trimmed },
       ]);
     },
     [pushFrame, updateCanInterrupt, updateStreaming],
+  );
+
+  const sendConfigUpdate = useCallback(
+    (update: { transcriptionProvider?: string; ttsProvider?: string; language?: string }) => {
+      if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
+      const payload: Record<string, unknown> = { type: "config-updated", ...update };
+      socketRef.current.send(JSON.stringify(payload));
+      pushFrame("outbound", "config-updated", payload);
+      const parts: string[] = [];
+      if (update.transcriptionProvider) parts.push(`STT → ${update.transcriptionProvider}`);
+      if (update.ttsProvider) parts.push(`TTS → ${update.ttsProvider}`);
+      if (update.language) parts.push(`language → ${update.language}`);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `cfg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+          role: "system",
+          text: `Relay config-updated sent (${parts.join(", ")}).`,
+        },
+      ]);
+    },
+    [pushFrame],
   );
 
   const sendDtmf = useCallback(
@@ -403,6 +461,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
       const wasStreaming = streamingRef.current;
       assistantTextRef.current = "";
+      spokenBufferRef.current = "";
       updateStreaming(false);
       updateCanInterrupt(false);
       const payload = { type: "dtmf", digit };
@@ -414,7 +473,11 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         if (wasStreaming && tail && tail.role === "assistant" && tail.streaming) {
           next[next.length - 1] = { ...tail, streaming: false, interrupted: true };
         }
-        next.push({ id: `d_${Date.now()}_${digit}`, role: "user", text: `[DTMF ${digit}]` });
+        next.push({
+          id: `d_${Date.now()}_${digit}_${Math.random().toString(16).slice(2, 6)}`,
+          role: "user",
+          text: `[DTMF ${digit}]`,
+        });
         return next;
       });
     },
@@ -431,8 +494,9 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
         return;
       }
       const heard =
-        utteranceOverride ??
-        (assistantTextRef.current.trim().split(/\s+/).slice(0, 6).join(" ") || "");
+        utteranceOverride?.trim() ||
+        assistantTextRef.current.trim().split(/\s+/).slice(0, 6).join(" ") ||
+        "";
       const payload = {
         type: "interrupt",
         utteranceUntilInterrupt: heard,
@@ -443,6 +507,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
       updateStreaming(false);
       updateCanInterrupt(false);
       assistantTextRef.current = "";
+      spokenBufferRef.current = "";
       setMessages((prev) => {
         const tail = prev[prev.length - 1];
         if (tail && tail.role === "assistant") {
@@ -469,6 +534,7 @@ export function useRelaySimulator(onCallStarted?: (callSid: string) => void) {
     startCall,
     disconnect,
     sendPrompt,
+    sendConfigUpdate,
     sendDtmf,
     sendInterrupt,
   };

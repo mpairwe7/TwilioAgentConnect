@@ -274,4 +274,24 @@ describe("Next.js /api/ops/[...path] auth proxy", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("allowlists GET /api/ops/system/twiml-preview and requires auth", async () => {
+    const denied = await GET(
+      new NextRequest("http://localhost:3000/api/ops/system/twiml-preview"),
+      { params: Promise.resolve({ path: ["system", "twiml-preview"] }) },
+    );
+    expect(denied.status).toBe(401);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ twiml: "<Response/>" }), { status: 200 }),
+    );
+    const allowed = await GET(
+      new NextRequest("http://localhost:3000/api/ops/system/twiml-preview", {
+        headers: { Authorization: "Bearer console-bearer-token" },
+      }),
+      { params: Promise.resolve({ path: ["system", "twiml-preview"] }) },
+    );
+    expect(allowed.status).toBe(200);
+    expect(fetchSpy.mock.calls[0][0]).toBe("http://backend:8000/api/system/twiml-preview");
+  });
 });

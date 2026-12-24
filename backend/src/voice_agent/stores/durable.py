@@ -452,6 +452,8 @@ class DurableStore(Protocol):
 
     async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]: ...
 
+    async def get_ops_audit_counts(self) -> dict[str, int]: ...
+
     async def close(self) -> None: ...
 
 
@@ -972,6 +974,20 @@ class SQLiteDurableStore:
         ).fetchall()
         return [_map_eval_run(r) for r in rows]
 
+    async def get_ops_audit_counts(self) -> dict[str, int]:
+        conn = await self._get_conn()
+        rows = await (
+            await conn.execute(
+                """
+                SELECT event_type, COUNT(*) AS cnt
+                FROM audit_events
+                WHERE event_type IN ('POLICY_DENIED', 'PROVIDER_FAILOVER', 'BARGE_IN')
+                GROUP BY event_type
+                """
+            )
+        ).fetchall()
+        return {str(r["event_type"]): int(r["cnt"]) for r in rows}
+
     async def close(self) -> None:
         if self._conn is not None:
             await self._conn.close()
@@ -1477,6 +1493,19 @@ class PostgresDurableStore:
                 "SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT $1", limit
             )
         return [_map_eval_run(r) for r in rows]
+
+    async def get_ops_audit_counts(self) -> dict[str, int]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT event_type, COUNT(*) AS cnt
+                FROM audit_events
+                WHERE event_type IN ('POLICY_DENIED', 'PROVIDER_FAILOVER', 'BARGE_IN')
+                GROUP BY event_type
+                """
+            )
+        return {str(r["event_type"]): int(r["cnt"]) for r in rows}
 
     async def close(self) -> None:
         if self._pool is not None:

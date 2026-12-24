@@ -18,6 +18,7 @@ from voice_agent.protocol import (
     ErrorEvent,
     InfoEvent,
     InterruptEvent,
+    LanguageMessage,
     OutboundRelayMessage,
     PromptEvent,
     SetupEvent,
@@ -27,6 +28,7 @@ from voice_agent.security.redaction import PIIRedactor, StreamingPIIRedactor
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.stores.durable import DurableStore
 from voice_agent.stores.hot_state import HotStateStore
+from voice_agent.tac_bridge import SUPPORTED_LANGUAGES
 from voice_agent.telemetry.tracing import span_context
 from voice_agent.tools.runner import TimeoutToolRunner, ToolSpec, export_tool_schemas
 
@@ -103,6 +105,7 @@ class TurnOrchestrator:
         self._handoff_done: asyncio.Event | None = None
         self._pending_handoff_id: str | None = None
         self._pending_handoff_packet: HandoffPacket | None = None
+        self._active_language = "en-US"
 
     @property
     def is_closed(self) -> bool:
@@ -591,7 +594,11 @@ class TurnOrchestrator:
                             },
                         ):
                             async for chunk in self._llm.stream_turn(
-                                system_prompt=f"{_SYSTEM_PROMPT}\nPrior context:\n{self.memory_context.prompt_summary()}",
+                                system_prompt=(
+                                    f"{_SYSTEM_PROMPT}\n"
+                                    f"Active caller language: {self._active_language}\n"
+                                    f"Prior context:\n{self.memory_context.prompt_summary()}"
+                                ),
                                 history=self._history[:-1],
                                 user_text=safe_prompt,
                                 verified=self.guardrails.state.identity_verified,
@@ -812,6 +819,19 @@ class TurnOrchestrator:
         await self._durable.append_wire_frame(
             self.call_sid, "inbound", "info", event.model_dump(by_alias=True)
         )
+        if event.name == "configUpdated" and isinstance(event.value, dict):
+            val = event.value
+            await self.handle_config_updated(
+                ConfigUpdatedEvent(
+                    type="config-updated",
+                    transcriptionProvider=val.get("transcriptionProvider"),
+                    ttsProvider=val.get("ttsProvider"),
+                    voice=val.get("voice"),
+                    language=val.get("language"),
+                ),
+                emit_language_command=False,
+            )
+            return
         await self._durable.append_audit_event(
             self.call_sid,
             "RELAY_INFO",
@@ -820,20 +840,53 @@ class TurnOrchestrator:
             metadata={"name": event.name},
         )
 
-    async def handle_config_updated(self, event: ConfigUpdatedEvent) -> None:
+    async def handle_config_updated(
+        self,
+        event: ConfigUpdatedEvent,
+        *,
+        emit_language_command: bool = True,
+    ) -> None:
+        if self._is_terminal_or_handoff() or not self.call_sid:
+            return
         payload = event.model_dump(by_alias=True, exclude_none=True)
         await self._durable.append_wire_frame(self.call_sid, "inbound", "config-updated", payload)
-        await self._durable.append_audit_event(
-            self.call_sid,
-            "PROVIDER_FAILOVER",
-            "WARN",
-            "ConversationRelay switched speech provider cleanly mid-call.",
-            metadata=payload,
-        )
-        await self._ops.publish(
-            "provider_failover",
-            {"call_sid": self.call_sid, **payload},
-        )
+        has_provider_failover = bool(event.transcription_provider or event.tts_provider)
+        if has_provider_failover:
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "PROVIDER_FAILOVER",
+                "WARN",
+                "ConversationRelay switched speech provider cleanly mid-call.",
+                metadata=payload,
+            )
+            await self._ops.publish(
+                "provider_failover",
+                {"call_sid": self.call_sid, **payload},
+            )
+        if event.language:
+            if event.language not in SUPPORTED_LANGUAGES:
+                await self._durable.append_audit_event(
+                    self.call_sid,
+                    "UNSUPPORTED_LANGUAGE_IGNORED",
+                    "WARN",
+                    f"Ignored unsupported language code: {event.language[:24]}.",
+                )
+                return
+            if event.language != self._active_language:
+                self._active_language = event.language
+                await self._durable.append_audit_event(
+                    self.call_sid,
+                    "LANGUAGE_SWITCHED",
+                    "INFO",
+                    f"ConversationRelay switched active language to {event.language}.",
+                    metadata={"language": event.language},
+                )
+                await self._ops.publish(
+                    "language_switched",
+                    {"call_sid": self.call_sid, "language": event.language},
+                )
+                if emit_language_command:
+                    await self._emit_wire(LanguageMessage(language=event.language))
 
     async def handle_error(self, event: ErrorEvent) -> None:
         await self._durable.append_wire_frame(
