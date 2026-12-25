@@ -1,5 +1,9 @@
 import type { Metadata, Viewport } from "next";
+import tokens from "@/design-system/tokens.json";
 import "./globals.css";
+
+const LIGHT_CANVAS = tokens.primitive.color["slate-50"].$value;
+const DARK_CANVAS = tokens.primitive.color["slate-950"].$value;
 
 export const metadata: Metadata = {
   title: "Aegis Voice — Twilio Agent Connect Command Center",
@@ -12,12 +16,12 @@ export const viewport: Viewport = {
   initialScale: 1,
   viewportFit: "cover",
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#f7f8fa" },
-    { media: "(prefers-color-scheme: dark)", color: "#0e1117" },
+    { media: "(prefers-color-scheme: light)", color: LIGHT_CANVAS },
+    { media: "(prefers-color-scheme: dark)", color: DARK_CANVAS },
   ],
 };
 
-const THEME_INIT_SCRIPT = `(function(){var s=null;try{s=localStorage.getItem('aegis-theme');}catch(e){}var t=(s==='dark'||s==='light')?s:'light';if(t!=='dark'&&s!=='light'){try{if(window.matchMedia('(prefers-color-scheme: dark)').matches){t='dark';}}catch(e){}}document.documentElement.dataset.theme=t;var c=t==='dark'?'#0e1117':'#f7f8fa';var metas=document.querySelectorAll('meta[name="theme-color"]');if(metas.length>0){for(var i=0;i<metas.length;i++){metas[i].setAttribute('content',c);}}else if(document.head){var m=document.createElement('meta');m.name='theme-color';m.content=c;document.head.appendChild(m);}})();`;
+const THEME_INIT_SCRIPT = `(function(){var s=null;try{s=localStorage.getItem('aegis-theme');}catch(e){}var t=(s==='dark'||s==='light')?s:null;if(!t){t='light';try{if(window.matchMedia('(prefers-color-scheme: dark)').matches){t='dark';}}catch(e){}}document.documentElement.dataset.theme=t;var c=t==='dark'?'${DARK_CANVAS}':'${LIGHT_CANVAS}';var metas=document.querySelectorAll('meta[name="theme-color"]');if(metas.length>0){for(var i=0;i<metas.length;i++){metas[i].setAttribute('content',c);}}else if(document.head){var m=document.createElement('meta');m.name='theme-color';m.content=c;document.head.appendChild(m);}})();`;
 
 export default function RootLayout({
   children,

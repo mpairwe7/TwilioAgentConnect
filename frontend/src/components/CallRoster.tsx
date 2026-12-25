@@ -2,6 +2,7 @@
 
 import { memo } from "react";
 import { PhoneIncoming, RefreshCw } from "lucide-react";
+import { Badge, type BadgeTone } from "@/components/ui/Badge";
 import type { CallSummary } from "@/lib/types";
 
 interface CallRosterProps {
@@ -24,26 +25,10 @@ const FILTERS: Array<"ALL" | "LIVE" | "HANDOFF" | "CLOSED"> = [
   "CLOSED",
 ];
 
-function badgeStyle(status: string): React.CSSProperties {
-  if (status === "LIVE") {
-    return {
-      backgroundColor: "var(--ok-tint)",
-      color: "var(--ok)",
-      borderColor: "var(--ok-border)",
-    };
-  }
-  if (status === "HANDOFF") {
-    return {
-      backgroundColor: "var(--warn-tint)",
-      color: "var(--warn)",
-      borderColor: "var(--warn-border)",
-    };
-  }
-  return {
-    backgroundColor: "var(--bg-rail)",
-    color: "var(--text-muted)",
-    borderColor: "var(--border-rule)",
-  };
+function statusTone(status: string): BadgeTone {
+  if (status === "LIVE") return "ok";
+  if (status === "HANDOFF") return "warn";
+  return "neutral";
 }
 
 function ttftColor(ms: number | null, budgetMs: number, warnMs: number): string {
@@ -67,11 +52,7 @@ export const CallRoster = memo(function CallRoster({
 }: CallRosterProps) {
   return (
     <aside
-      className="flex w-full shrink-0 flex-col border-b lg:h-[calc(100dvh-52px)] lg:w-[280px] lg:border-r lg:border-b-0"
-      style={{
-        backgroundColor: "var(--bg-rail)",
-        borderColor: "var(--border-rule)",
-      }}
+      className="ops-rail flex w-full shrink-0 flex-col border-b lg:h-full lg:min-h-0 lg:w-[280px] lg:border-r lg:border-b-0"
       aria-label="Call roster"
     >
       <div className="flex items-center justify-between px-3 pt-3 pb-2">
@@ -80,7 +61,7 @@ export const CallRoster = memo(function CallRoster({
           type="button"
           onClick={onRefresh}
           aria-label="Refresh call roster"
-          className="ops-transition ops-touch-target ops-btn-secondary inline-flex h-7 w-7 items-center justify-center rounded-[5px]"
+          className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex min-h-8 min-w-8 items-center justify-center rounded-[5px]"
           style={{ color: "var(--text-secondary)" }}
         >
           <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
@@ -99,13 +80,9 @@ export const CallRoster = memo(function CallRoster({
               key={filter}
               type="button"
               aria-pressed={active}
+              data-active={active}
               onClick={() => onFilterChange(filter)}
-              className="ops-transition ops-chip-btn rounded-[5px] border px-2 py-0.5 text-[11px] font-medium"
-              style={{
-                backgroundColor: active ? "var(--accent-tint)" : "var(--bg-surface)",
-                borderColor: active ? "var(--accent)" : "var(--border-rule)",
-                color: active ? "var(--accent-text)" : "var(--text-secondary)",
-              }}
+              className="ops-transition ops-chip-btn rounded-[5px] px-2 py-0.5 text-[11px] font-medium"
             >
               {filter === "ALL" ? "All" : filter.charAt(0) + filter.slice(1).toLowerCase()}
             </button>
@@ -122,11 +99,7 @@ export const CallRoster = memo(function CallRoster({
             {[0, 1, 2].map((key) => (
               <div
                 key={key}
-                className="h-16 animate-pulse rounded-[6px] border"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  borderColor: "var(--border-rule)",
-                }}
+                className="ops-surface h-16 animate-pulse rounded-[6px] border"
               />
             ))}
           </div>
@@ -146,37 +119,31 @@ export const CallRoster = memo(function CallRoster({
             <button
               type="button"
               onClick={onOpenSimulator}
-              className="ops-transition ops-touch-target ops-btn-primary rounded-[6px] px-2.5 py-1.5 text-[12px] font-medium"
+              className="ops-transition ops-touch-target ops-btn-primary ops-no-print rounded-[6px] px-2.5 py-1.5 text-[12px] font-medium"
             >
               Open Call Simulator
             </button>
           </div>
         ) : (
-          <ul className="divide-y" style={{ borderColor: "var(--border-rule)" }}>
+          <ul className="divide-y divide-[var(--border-rule)]">
             {calls.map((call) => {
               const selected = call.call_sid === selectedCallSid;
               return (
-                <li key={call.call_sid}>
+                <li key={call.call_sid} className="ops-virtual-item">
                   <button
                     type="button"
                     aria-current={selected ? "true" : undefined}
+                    data-active={selected}
                     onClick={() => onSelectCall(call.call_sid)}
                     className="ops-transition ops-row-btn flex min-h-[44px] w-full flex-col gap-1.5 px-3 py-2.5 text-left"
-                    style={{
-                      backgroundColor: selected ? "var(--bg-surface)" : "transparent",
-                      boxShadow: selected ? "inset 0 0 0 1px var(--accent)" : "none",
-                    }}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-[13px] font-semibold">
                         {call.customer_name ?? call.caller_masked}
                       </span>
-                      <span
-                        className="shrink-0 rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold tracking-wide"
-                        style={badgeStyle(call.status)}
-                      >
+                      <Badge tone={statusTone(call.status)} className="shrink-0 tracking-wide">
                         {call.status}
-                      </span>
+                      </Badge>
                     </div>
                     <div
                       className="flex items-center justify-between gap-2 text-[11px]"

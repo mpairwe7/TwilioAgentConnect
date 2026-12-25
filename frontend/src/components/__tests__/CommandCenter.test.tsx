@@ -309,7 +309,8 @@ describe("Aegis Voice Command Center components", () => {
       />,
     );
     const badge = screen.getByText(/freeze_card · TOOL_ERROR/);
-    expect(badge).toHaveStyle({ color: "var(--danger)" });
+    expect(badge).toHaveAttribute("data-tone", "danger");
+    expect(badge).toHaveClass("ops-badge-danger");
   });
 
   it("renders cumulative TTFT pin marker in LatencyWaterfall", () => {
@@ -445,6 +446,7 @@ describe("Aegis Voice Command Center components", () => {
       "true",
     );
     const mobileNav = screen.getByRole("navigation", { name: "Mobile sections" });
+    expect(within(mobileNav).getByText("2")).toBeInTheDocument();
     fireEvent.click(within(mobileNav).getByRole("button", { name: /handoffs/i }));
     expect(onTabChange).toHaveBeenCalledWith("handoffs");
   });
@@ -860,7 +862,8 @@ describe("Aegis Voice Command Center components", () => {
           }}
         />,
       );
-      expect(screen.getByText("SLA 96.4%")).toBeInTheDocument();
+      expect(screen.getByText("SLA").tagName).toBe("DT");
+      expect(screen.getByText("96.4%").tagName).toBe("DD");
       const toggle = screen.getByRole("button", { name: /inspect twiml/i });
       expect(toggle).toHaveAttribute("aria-expanded", "false");
       await act(async () => {
@@ -902,8 +905,9 @@ describe("Aegis Voice Command Center components", () => {
       expect(screen.getByRole("button", { name: /sim-swap account takeover/i })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /voice mic/i })).toBeDisabled();
 
-      fireEvent.click(screen.getByRole("button", { name: /run live judge demo/i }));
-      expect(await screen.findByRole("button", { name: /stop demo/i })).toBeInTheDocument();
+      const controls = screen.getByLabelText("Simulator controls");
+      fireEvent.click(within(controls).getByRole("button", { name: /run live judge demo/i }));
+      expect(await within(controls).findByRole("button", { name: /stop demo/i })).toBeInTheDocument();
       await vi.waitFor(() =>
         expect(sentFrames.some((f) => f.type === "setup")).toBe(true),
       );
@@ -917,8 +921,8 @@ describe("Aegis Voice Command Center components", () => {
         sentFrames.some((f) => f.type === "config-updated" && f.language === "es-US"),
       ).toBe(true);
 
-      fireEvent.click(screen.getByRole("button", { name: /stop demo/i }));
-      expect(screen.getByRole("button", { name: /run live judge demo/i })).toBeInTheDocument();
+      fireEvent.click(within(controls).getByRole("button", { name: /stop demo/i }));
+      expect(within(controls).getByRole("button", { name: /run live judge demo/i })).toBeInTheDocument();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1139,5 +1143,227 @@ describe("Aegis Voice Command Center components", () => {
       delete (window as unknown as Record<string, unknown>).SpeechRecognition;
       vi.unstubAllGlobals();
     }
+  });
+
+  it("confirms Drain node and Force Handoff via alertdialog, supports shortcuts dialog, and handles call detail errors without empty flash", async () => {
+    const drainCalls: boolean[] = [];
+    const handoffCalls: string[] = [];
+    let failSecondDetail = true;
+    const secondCall: CallDetail = {
+      ...MOCK_CALL,
+      call_sid: "CA_UI_2",
+      customer_name: "David Chen",
+    };
+
+    class MockWS {
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      close = vi.fn();
+      constructor() {
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWS);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/ops-auth") {
+        return new Response(JSON.stringify({ authenticated: true, auth_required: false }), { status: 200 });
+      }
+      if (url === "/api/ops/system/status") {
+        return new Response(
+          JSON.stringify({
+            service: "aegis-voice",
+            region: "us1",
+            tac_sdk_version: "2.8.0",
+            tac_mode: "simulator",
+            twilio_configured: false,
+            stt_provider: "deepgram",
+            stt_fallback_provider: "google",
+            tts_provider: "elevenlabs",
+            tts_voice: "Jessica-flash_v2_5",
+            llm_provider: "mock",
+            hot_state_backend: "in_memory",
+            durable_backend: "sqlite",
+            active_calls: 2,
+            total_calls: 2,
+            queued_handoffs: 0,
+            draining: false,
+            p50_ttft_ms: 12,
+            p95_ttft_ms: 40,
+            ttft_budget_ms: 500,
+            ttft_warn_ms: 700,
+            tool_filler_delay_ms: 450,
+            tool_timeout_ms: 1800,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/ops/calls") {
+        return new Response(JSON.stringify({ calls: [MOCK_CALL, secondCall] }), { status: 200 });
+      }
+      if (url === "/api/ops/calls/CA_UI_1") {
+        return new Response(JSON.stringify(MOCK_CALL), { status: 200 });
+      }
+      if (url === "/api/ops/calls/CA_UI_2") {
+        if (failSecondDetail) {
+          failSecondDetail = false;
+          return new Response("boom", { status: 500 });
+        }
+        return new Response(JSON.stringify(secondCall), { status: 200 });
+      }
+      if (url === "/api/ops/calls/CA_UI_1/force-handoff") {
+        handoffCalls.push("CA_UI_1");
+        return new Response(JSON.stringify({ call_sid: "CA_UI_1", handoff_triggered: true }), { status: 200 });
+      }
+      if (url === "/api/ops/admin/drain" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { draining: boolean };
+        drainCalls.push(body.draining);
+        return new Response(JSON.stringify({ draining: body.draining, active_calls: 2 }), { status: 200 });
+      }
+      if (url === "/api/ops/handoffs") return new Response(JSON.stringify({ handoffs: [] }), { status: 200 });
+      if (url === "/api/ops/evals/scenarios") return new Response(JSON.stringify({ scenarios: [MOCK_SCENARIO] }), { status: 200 });
+      if (url === "/api/ops/evals/runs") return new Response(JSON.stringify({ runs: [MOCK_RUN] }), { status: 200 });
+      if (url === "/api/ops/ops/ws-ticket") return new Response(JSON.stringify({ ticket: "tok-1", expires_in: 30 }), { status: 200 });
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await act(async () => {
+        render(<CommandCenterPage />);
+      });
+      await screen.findByRole("heading", { name: "Maya Lin" });
+
+      const drainBtn = screen.getByRole("button", { name: /drain node/i });
+      drainBtn.focus();
+      fireEvent.click(drainBtn);
+      const drainDialog = await screen.findByRole("alertdialog", { name: "Drain this voice node?" });
+      expect(within(drainDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+      fireEvent.keyDown(window, { key: "?" });
+      expect(screen.queryByRole("dialog", { name: /keyboard shortcuts/i })).not.toBeInTheDocument();
+      fireEvent.pointerDown(within(drainDialog).getByText("Drain this voice node?"));
+      fireEvent.click(drainDialog);
+      expect(screen.getByRole("alertdialog", { name: "Drain this voice node?" })).toBeInTheDocument();
+      fireEvent.click(within(drainDialog).getByRole("button", { name: "Cancel" }));
+      expect(drainCalls).toEqual([]);
+      expect(drainBtn).toHaveFocus();
+
+      fireEvent.click(drainBtn);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Confirm Drain" }));
+      });
+      expect(drainCalls).toEqual([true]);
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /draining \(503\)/i }));
+      });
+      expect(drainCalls).toEqual([true, false]);
+
+      fireEvent.click(screen.getByRole("button", { name: /force handoff/i }));
+      const hoDialog = await screen.findByRole("alertdialog", { name: "Force warm handoff?" });
+      expect(hoDialog).toHaveTextContent(/Maya Lin \(CA_UI_1\)/);
+      await act(async () => {
+        fireEvent.click(within(hoDialog).getByRole("button", { name: "Confirm Handoff" }));
+      });
+      expect(handoffCalls).toEqual(["CA_UI_1"]);
+
+      const simInput = screen.getByLabelText(/caller utterance/i);
+      fireEvent.keyDown(simInput, { key: "?" });
+      expect(screen.queryByRole("dialog", { name: /keyboard shortcuts/i })).not.toBeInTheDocument();
+
+      fireEvent.keyDown(window, { key: "?" });
+      const shortcuts = await screen.findByRole("dialog", { name: /keyboard shortcuts/i });
+      expect(shortcuts).toHaveTextContent("Alt + 1");
+      fireEvent.keyDown(shortcuts, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: /keyboard shortcuts/i })).not.toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /David Chen/i }));
+      });
+      expect(screen.queryByText("Ready for Live Voice Telemetry")).not.toBeInTheDocument();
+      const errAlert = await screen.findByRole("alert");
+      expect(errAlert).toHaveTextContent(/Failed to Load Call Telemetry/i);
+      await act(async () => {
+        fireEvent.click(within(errAlert).getByRole("button", { name: "Retry" }));
+      });
+      expect(await screen.findByRole("heading", { name: "David Chen" })).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows clipboard failure alert and focusable pre in HandoffDesk, mobile views and log semantics in CallSimulator, breakdown in LatencyWaterfall, and skeleton in EvalLab", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <HandoffDesk
+        handoffs={[
+          {
+            ...MOCK_HANDOFF,
+            status: "CLAIMED",
+            claimed_by: "Jordan Hayes",
+            conference_room: "aegis-handoff-HO-TEST1234",
+          },
+        ]}
+        busyId={null}
+        onClaim={vi.fn()}
+        onResolve={vi.fn()}
+      />,
+    );
+    expect(screen.getByLabelText("Redacted handoff payload JSON")).toHaveAttribute("tabindex", "0");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /copy conference room/i }));
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not copy conference room/i);
+
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    const mobList = screen.getByRole("tablist", { name: "Simulator mobile views" });
+    const convBtn = within(mobList).getByRole("tab", { name: "Conversation" });
+    fireEvent.click(convBtn);
+    expect(convBtn).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("log", { name: "Simulated conversation transcript" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: /Send prompt: My card is 4111 1111 1111 1111 and CVV 739/i,
+      }),
+    ).toHaveAttribute(
+      "title",
+      "My card is 4111 1111 1111 1111 and CVV 739, connect me to a human agent.",
+    );
+
+    render(<LatencyWaterfall turns={MOCK_CALL.turns} budgetMs={500} warnMs={700} />);
+    expect(
+      screen.getByRole("img", { name: /Turn 2 latency: Guardrail 1\.2 ms, Tool 45 ms/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/G 1\.2 · T 45 · S 120\.0 · TTFT 120 ms/)).toBeInTheDocument();
+
+    const { rerender } = render(
+      <EvalLab
+        scenarios={[]}
+        runs={[MOCK_RUN]}
+        running={true}
+        loadingScenarios={true}
+        onRunSuite={vi.fn()}
+      />,
+    );
+    expect(screen.getByLabelText("Loading evaluation scenarios")).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText("Pass rate").tagName).toBe("DT");
+    const newRun: EvalRunReport = { ...MOCK_RUN, run_id: "eval_new_999" };
+    rerender(
+      <EvalLab
+        scenarios={[MOCK_SCENARIO]}
+        runs={[newRun, MOCK_RUN]}
+        running={false}
+        loadingScenarios={false}
+        onRunSuite={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Showing run eval_new_999")).toBeInTheDocument();
   });
 });
