@@ -15,12 +15,16 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { Badge } from "@/components/ui/Badge";
 import { useRelaySimulator } from "@/lib/api";
 import { useBrowserVoice } from "@/lib/browser-voice";
 
 interface CallSimulatorProps {
   onCallStarted: (callSid: string) => void;
 }
+
+type SimulatorMobileView = "controls" | "conversation" | "frames";
+const SIMULATOR_MOBILE_VIEWS: SimulatorMobileView[] = ["controls", "conversation", "frames"];
 
 const PRESETS = [
   {
@@ -86,7 +90,15 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
   const [speakEnabled, setSpeakEnabled] = useState(false);
   const [demoStep, setDemoStep] = useState(0);
   const [demoLabel, setDemoLabel] = useState("");
+  const [mobileView, setMobileView] = useState<SimulatorMobileView>("controls");
 
+  const logRef = useRef<HTMLOListElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const mobileTabRefs = useRef<Record<SimulatorMobileView, HTMLButtonElement | null>>({
+    controls: null,
+    conversation: null,
+    frames: null,
+  });
   const demoTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const languageRef = useRef(language);
   languageRef.current = language;
@@ -121,6 +133,19 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
   const activePreset = PRESETS.find((p) => p.id === selectedPresetId) ?? PRESETS[0];
   const reversedFrames = useMemo(() => sim.frames.slice().reverse(), [sim.frames]);
 
+  useEffect(() => {
+    const el = logRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [mobileView, sim.messages]);
+
+  const handleLogScroll = () => {
+    const el = logRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distanceFromBottom < 80;
+  };
+
   const clearDemoTimers = useCallback(() => {
     for (const timer of demoTimersRef.current) {
       clearTimeout(timer);
@@ -137,7 +162,10 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
   useEffect(() => () => clearDemoTimers(), [clearDemoTimers]);
 
   useEffect(() => {
-    if (demoStep > 0 && (Boolean(sim.error) || (demoStep > 1 && (!sim.connected || sim.handoffData)))) {
+    if (
+      demoStep > 0 &&
+      (Boolean(sim.error) || (demoStep > 1 && (!sim.connected || sim.handoffData)))
+    ) {
       stopDemo();
     }
   }, [demoStep, sim.connected, sim.error, sim.handoffData, stopDemo]);
@@ -156,7 +184,9 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
 
   const runJudgeDemo = useCallback(() => {
     resetForNewCall();
+    stickToBottomRef.current = true;
     setSelectedPresetId("verified_freeze");
+    setMobileView("conversation");
     setDemoStep(1);
     setDemoLabel("Starting live Maya Lin ConversationRelay call");
     sim.startCall({
@@ -211,6 +241,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!utterance.trim()) return;
+    stickToBottomRef.current = true;
     voice.resetTurnSpeech();
     sim.sendPrompt(utterance, language);
     setUtterance("");
@@ -239,15 +270,105 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
     sim.disconnect();
   };
 
+  const handleMobileTabKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    current: SimulatorMobileView,
+  ) => {
+    const idx = SIMULATOR_MOBILE_VIEWS.indexOf(current);
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % SIMULATOR_MOBILE_VIEWS.length;
+    else if (event.key === "ArrowLeft")
+      nextIdx = (idx - 1 + SIMULATOR_MOBILE_VIEWS.length) % SIMULATOR_MOBILE_VIEWS.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = SIMULATOR_MOBILE_VIEWS.length - 1;
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      const nextView = SIMULATOR_MOBILE_VIEWS[nextIdx];
+      setMobileView(nextView);
+      mobileTabRefs.current[nextView]?.focus();
+    }
+  };
+
   return (
-    <div className="grid min-h-[calc(100dvh-52px)] grid-cols-1 xl:grid-cols-[340px_1fr_360px]">
+    <div className="flex min-h-0 flex-1 flex-col xl:grid xl:h-full xl:grid-cols-[340px_1fr_360px]">
+      <div
+        role="tablist"
+        aria-label="Simulator mobile views"
+        className="ops-surface ops-no-print grid shrink-0 grid-cols-3 gap-1 border-b p-2 xl:hidden"
+      >
+        {(
+          [
+            { id: "controls", label: "Controls" },
+            { id: "conversation", label: "Conversation" },
+            { id: "frames", label: `Frames (${sim.frames.length})` },
+          ] as const
+        ).map((item) => {
+          const active = mobileView === item.id;
+          return (
+            <button
+              key={item.id}
+              ref={(el) => {
+                mobileTabRefs.current[item.id] = el;
+              }}
+              id={`sim-tab-${item.id}`}
+              type="button"
+              role="tab"
+              tabIndex={active ? 0 : -1}
+              aria-selected={active}
+              aria-controls={`sim-panel-${item.id}`}
+              data-active={active}
+              onClick={() => setMobileView(item.id)}
+              onKeyDown={(e) => handleMobileTabKeyDown(e, item.id)}
+              className="ops-transition ops-chip-btn rounded-[6px] px-2 py-1.5 text-[12px] font-medium whitespace-nowrap"
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {demoStep > 0 && demoLabel && (
+        <div
+          aria-live="polite"
+          className="ops-alert ops-alert-accent ops-no-print shrink-0 items-center justify-between rounded-none border-x-0 border-t-0 xl:hidden"
+        >
+          <span className="font-mono-tech text-[11px]">
+            Step {demoStep}/{JUDGE_DEMO_TOTAL_STEPS}: {demoLabel}
+          </span>
+          <button
+            type="button"
+            onClick={stopDemo}
+            className="ops-transition ops-touch-target ops-btn-danger shrink-0 rounded-[5px] px-2.5 py-1 text-[11px] font-medium"
+          >
+            Stop Demo
+          </button>
+        </div>
+      )}
+
+      {voice.voiceError && (
+        <div
+          role="alert"
+          className="ops-alert ops-alert-danger ops-no-print shrink-0 rounded-none border-x-0 border-t-0"
+        >
+          {voice.voiceError}
+        </div>
+      )}
+
+      {sim.error && (
+        <div
+          role="alert"
+          className="ops-alert ops-alert-danger ops-no-print shrink-0 rounded-none border-x-0 border-t-0"
+        >
+          {sim.error}
+        </div>
+      )}
+
       <section
+        id="sim-panel-controls"
         aria-label="Simulator controls"
-        className="space-y-5 border-b p-4 xl:border-r xl:border-b-0"
-        style={{
-          backgroundColor: "var(--bg-rail)",
-          borderColor: "var(--border-rule)",
-        }}
+        className={`ops-rail space-y-5 border-b p-4 xl:block xl:h-full xl:min-h-0 xl:overflow-y-auto xl:border-r xl:border-b-0 ${
+          mobileView === "controls" ? "block" : "hidden"
+        }`}
       >
         <div>
           <h1 className="text-[15px] font-semibold tracking-tight">ConversationRelay Simulator</h1>
@@ -281,14 +402,14 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
             aria-live="polite"
             className={
               demoStep > 0 && demoLabel
-                ? "font-mono-tech rounded-[5px] border px-2.5 py-1.5 text-[11px]"
+                ? "font-mono-tech hidden rounded-[5px] border px-2.5 py-1.5 text-[11px] xl:block"
                 : "sr-only"
             }
             style={
               demoStep > 0 && demoLabel
                 ? {
                     backgroundColor: "var(--accent-tint)",
-                    borderColor: "var(--accent)",
+                    borderColor: "var(--accent-border-control)",
                     color: "var(--accent-text)",
                   }
                 : undefined
@@ -300,7 +421,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
           </p>
         </div>
 
-        <div className="space-y-2">
+        <div role="group" aria-label="Scenario presets" className="space-y-2">
           <h2 className="text-[12px] font-semibold" style={{ color: "var(--text-secondary)" }}>
             Scenario Presets
           </h2>
@@ -311,12 +432,9 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
                 key={preset.id}
                 type="button"
                 aria-pressed={active}
+                data-active={active}
                 onClick={() => setSelectedPresetId(preset.id)}
-                className="ops-transition ops-touch-target ops-row-btn flex w-full flex-col gap-0.5 rounded-[6px] border px-3 py-2 text-left"
-                style={{
-                  backgroundColor: active ? "var(--accent-tint)" : "var(--bg-surface)",
-                  borderColor: active ? "var(--accent)" : "var(--border-rule)",
-                }}
+                className="ops-transition ops-touch-target ops-preset-btn flex w-full flex-col gap-0.5 rounded-[6px] px-3 py-2 text-left"
               >
                 <span className="text-[13px] font-semibold">{preset.label}</span>
                 <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
@@ -332,6 +450,8 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
             type="button"
             onClick={() => {
               resetForNewCall();
+              stickToBottomRef.current = true;
+              setMobileView("conversation");
               sim.startCall({
                 fromNumber: activePreset.fromNumber,
                 customParameters: activePreset.customParameters,
@@ -386,12 +506,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
               id="sim-language"
               value={language}
               onChange={(e) => handleLanguageChange(e.target.value)}
-              className="ops-touch-target h-9 flex-1 rounded-[6px] border px-2.5 text-[12px]"
-              style={{
-                backgroundColor: "var(--bg-surface)",
-                borderColor: "var(--border-rule)",
-                color: "var(--text-primary)",
-              }}
+              className="ops-input ops-touch-target min-h-9 flex-1 rounded-[6px] px-2.5 py-1.5"
             >
               {LANGUAGES.map((item) => (
                 <option key={item.code} value={item.code}>
@@ -411,7 +526,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
               Valid PIN: 4821
             </span>
           </div>
-          <div className="grid grid-cols-3 gap-1.5">
+          <div role="group" aria-label="DTMF keypad" className="grid grid-cols-3 gap-1.5">
             {KEYPAD.map((digit) => (
               <button
                 key={digit}
@@ -422,7 +537,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
                   sim.sendDtmf(digit);
                 }}
                 aria-label={`DTMF ${digit}`}
-                className="font-mono-tech ops-transition ops-btn-secondary h-11 rounded-[6px] text-[14px] font-semibold disabled:cursor-not-allowed disabled:opacity-40"
+                className="font-mono-tech ops-transition ops-btn-secondary min-h-11 rounded-[6px] text-[14px] font-semibold disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {digit}
               </button>
@@ -431,15 +546,15 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
         </div>
       </section>
 
-      <section aria-label="Simulated conversation" className="flex flex-col">
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
-          style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: "var(--border-rule)",
-          }}
-        >
-          <div className="flex items-center gap-2">
+      <section
+        id="sim-panel-conversation"
+        aria-label="Simulated conversation"
+        className={`min-h-0 flex-1 flex-col xl:flex xl:h-full ${
+          mobileView === "conversation" ? "flex" : "hidden"
+        }`}
+      >
+        <div className="ops-surface flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <span
               className="inline-block h-2 w-2 rounded-full"
               style={{ backgroundColor: sim.connected ? "var(--ok)" : "var(--text-muted)" }}
@@ -449,26 +564,27 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
               {sim.callSid ?? "No active simulated call"}
             </span>
             {(voice.listening || voice.speaking) && (
-              <span
-                role="status"
-                className="inline-flex items-end gap-0.5 pl-1"
-                aria-label={voice.listening ? "Microphone listening" : "Agent speaking"}
-              >
-                {[8, 13, 10, 14, 7].map((h, i) => (
-                  <span
-                    key={i}
-                    className="w-0.5 rounded-full animate-pulse"
-                    style={{
-                      height: `${h}px`,
-                      backgroundColor: voice.listening ? "var(--ok)" : "var(--accent)",
-                    }}
-                  />
-                ))}
-              </span>
+              <Badge tone={voice.listening ? "ok" : "accent"}>
+                <span role="status" className="inline-flex items-center gap-1.5">
+                  <span className="inline-flex items-end gap-0.5" aria-hidden="true">
+                    {[6, 10, 8].map((h, i) => (
+                      <span
+                        key={i}
+                        className="w-0.5 animate-pulse rounded-full"
+                        style={{
+                          height: `${h}px`,
+                          backgroundColor: voice.listening ? "var(--ok)" : "var(--accent)",
+                        }}
+                      />
+                    ))}
+                  </span>
+                  <span>{voice.listening ? "Listening" : "Speaking"}</span>
+                </span>
+              </Badge>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="ops-no-print flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={!voice.ttsSupported}
@@ -517,14 +633,9 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
               type="button"
               disabled={!sim.connected || Boolean(sim.handoffData) || (!sim.canInterrupt && !voice.speaking)}
               onClick={handleInterrupt}
-              className="ops-transition ops-touch-target inline-flex items-center gap-1.5 rounded-[6px] border px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
-              style={{
-                backgroundColor:
-                  sim.canInterrupt || voice.speaking ? "var(--warn-tint)" : "var(--bg-rail)",
-                borderColor:
-                  sim.canInterrupt || voice.speaking ? "var(--warn-border)" : "var(--border-rule)",
-                color: sim.canInterrupt || voice.speaking ? "var(--warn)" : "var(--text-secondary)",
-              }}
+              className={`ops-transition ops-touch-target inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40 ${
+                sim.canInterrupt || voice.speaking ? "ops-btn-warn" : "ops-btn-secondary"
+              }`}
             >
               <Scissors className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
               Interrupt / Barge-In
@@ -532,58 +643,36 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
           </div>
         </div>
 
-        {voice.voiceError && (
-          <div
-            role="alert"
-            className="border-b px-4 py-1.5 text-[12px]"
-            style={{
-              backgroundColor: "var(--danger-tint)",
-              borderColor: "var(--danger-border)",
-              color: "var(--danger)",
-            }}
-          >
-            {voice.voiceError}
-          </div>
-        )}
-
         {voice.interimTranscript && (
           <div
-            className="border-b px-4 py-1.5 text-[12px]"
-            style={{
-              backgroundColor: "var(--accent-tint)",
-              borderColor: "var(--border-rule)",
-              color: "var(--accent-text)",
-            }}
+            role="status"
+            aria-live="polite"
+            className="ops-alert ops-alert-accent rounded-none border-x-0 border-t-0"
           >
             Listening: “{voice.interimTranscript}”
           </div>
         )}
 
-        {sim.error && (
-          <div
-            role="alert"
-            className="mx-4 mt-3 rounded-[6px] border px-3 py-2 text-[12px]"
-            style={{
-              backgroundColor: "var(--danger-tint)",
-              borderColor: "var(--danger-border)",
-              color: "var(--danger)",
-            }}
-          >
-            {sim.error}
-          </div>
-        )}
-
-        <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
+        <ol
+          ref={logRef}
+          onScroll={handleLogScroll}
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions text"
+          aria-label="Simulated conversation transcript"
+          className="max-h-[55dvh] min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4 lg:max-h-[65dvh] xl:max-h-none"
+        >
           {sim.messages.length === 0 ? (
-            <p className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
-              Click <strong>Run Live Judge Demo</strong> for a 16-second end-to-end attack, DTMF, STT failover,
-              freeze, and warm-handoff walkthrough—or click <strong>Start Call</strong> to drive it manually.
-            </p>
+            <li className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
+              Click <strong>Run Live Judge Demo</strong> for a 16-second end-to-end attack, DTMF, STT
+              failover, freeze, and warm-handoff walkthrough—or click <strong>Start Call</strong> to
+              drive it manually.
+            </li>
           ) : (
             sim.messages.map((msg) => (
-              <div
+              <li
                 key={msg.id}
-                className="max-w-[70ch] rounded-[6px] border px-3 py-2"
+                className="ops-virtual-item max-w-[70ch] rounded-[6px] border px-3 py-2"
                 style={{
                   backgroundColor:
                     msg.role === "user"
@@ -614,38 +703,34 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
                 </div>
                 <p className="text-[13px] leading-relaxed">{msg.text}</p>
                 {msg.handoffData && (
-                  <pre className="font-mono-tech mt-2 overflow-x-auto text-[11px]">
+                  <pre
+                    tabIndex={0}
+                    aria-label="Warm handoff data JSON"
+                    className="font-mono-tech mt-2 overflow-x-auto text-[11px]"
+                  >
                     {msg.handoffData}
                   </pre>
                 )}
-              </div>
+              </li>
             ))
           )}
-        </div>
+        </ol>
 
-        <div
-          className="space-y-2 border-t p-3"
-          style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: "var(--border-rule)",
-          }}
-        >
-          <div className="flex flex-wrap gap-1.5">
+        <div className="ops-surface ops-no-print shrink-0 space-y-2 border-t p-3">
+          <div className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 md:flex-wrap md:overflow-visible md:pb-0">
             {QUICK_PROMPTS.map((prompt) => (
               <button
                 key={prompt}
                 type="button"
+                title={prompt}
+                aria-label={`Send prompt: ${prompt}`}
                 disabled={!sim.connected}
                 onClick={() => {
+                  stickToBottomRef.current = true;
                   voice.resetTurnSpeech();
                   sim.sendPrompt(prompt, language);
                 }}
-                className="ops-transition ops-chip-btn rounded-[5px] border px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-40"
-                style={{
-                  backgroundColor: "var(--bg-rail)",
-                  borderColor: "var(--border-rule)",
-                  color: "var(--text-secondary)",
-                }}
+                className="ops-transition ops-chip-btn shrink-0 rounded-[5px] px-2 py-1 text-[11px] whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {prompt.length > 44 ? `${prompt.slice(0, 44)}…` : prompt}
               </button>
@@ -667,17 +752,12 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
                   ? "Type a caller utterance and press Enter…"
                   : "Start a call to send utterances"
               }
-              className="ops-touch-target h-9 flex-1 rounded-[6px] border px-3 text-[13px] disabled:opacity-50"
-              style={{
-                backgroundColor: "var(--bg-canvas)",
-                borderColor: "var(--border-rule)",
-                color: "var(--text-primary)",
-              }}
+              className="ops-input ops-touch-target min-h-9 flex-1 rounded-[6px] px-3 py-1.5 disabled:opacity-50"
             />
             <button
               type="submit"
               disabled={!sim.connected || !utterance.trim()}
-              className="ops-transition ops-touch-target ops-btn-primary inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+              className="ops-transition ops-touch-target ops-btn-primary inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Send className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
               Send
@@ -687,20 +767,13 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
       </section>
 
       <aside
+        id="sim-panel-frames"
         aria-label="Live protocol frames"
-        className="flex flex-col border-t xl:h-[calc(100dvh-52px)] xl:border-t-0 xl:border-l"
-        style={{
-          backgroundColor: "var(--bg-surface)",
-          borderColor: "var(--border-rule)",
-        }}
+        className={`ops-surface min-h-0 flex-col border-t xl:flex xl:h-full xl:border-t-0 xl:border-l ${
+          mobileView === "frames" ? "flex flex-1" : "hidden"
+        }`}
       >
-        <div
-          className="flex items-center justify-between border-b px-3 py-2.5"
-          style={{
-            backgroundColor: "var(--bg-rail)",
-            borderColor: "var(--border-rule)",
-          }}
-        >
+        <div className="ops-rail flex shrink-0 items-center justify-between border-b px-3 py-2.5">
           <h2 className="text-[12px] font-semibold">Live Protocol Frames</h2>
           <span className="font-mono-tech text-[11px]" style={{ color: "var(--text-muted)" }}>
             {sim.frames.length}
@@ -715,14 +788,11 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
             reversedFrames.map((frame, idx) => (
               <div
                 key={`${frame.created_at}-${idx}`}
-                className="rounded-[6px] border p-2"
-                style={{
-                  backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--border-rule)",
-                }}
+                className="ops-canvas ops-virtual-item rounded-[6px] border p-2"
+                style={{ borderColor: "var(--border-rule)" }}
               >
                 <div
-                  className="font-mono-tech pb-1 text-[10px] font-semibold"
+                  className="font-mono-tech pb-1 text-[11px] font-semibold"
                   style={{
                     color: frame.direction === "outbound" ? "var(--accent-text)" : "var(--ok)",
                   }}
@@ -731,6 +801,8 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
                   {frame.frame_type}
                 </div>
                 <pre
+                  tabIndex={0}
+                  aria-label={`${frame.direction === "outbound" ? "Outbound" : "Inbound"} ${frame.frame_type} protocol frame JSON`}
                   className="font-mono-tech overflow-x-auto text-[11px] leading-snug"
                   style={{ color: "var(--text-secondary)" }}
                 >

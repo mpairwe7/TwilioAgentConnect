@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useState } from "react";
 import { Check, CheckCircle2, Copy, ShieldAlert, UserCheck } from "lucide-react";
+import { Badge, type BadgeTone } from "@/components/ui/Badge";
+import { useClipboardFeedback } from "@/lib/useClipboardFeedback";
 import type { HandoffRecord } from "@/lib/types";
 
 interface HandoffDeskProps {
@@ -11,64 +13,44 @@ interface HandoffDeskProps {
   onResolve: (handoffId: string) => void;
 }
 
-function statusColors(status: HandoffRecord["status"]): React.CSSProperties {
-  if (status === "QUEUED") {
-    return {
-      backgroundColor: "var(--warn-tint)",
-      borderColor: "var(--warn-border)",
-      color: "var(--warn)",
-    };
-  }
-  if (status === "CLAIMED") {
-    return {
-      backgroundColor: "var(--accent-tint)",
-      borderColor: "var(--accent)",
-      color: "var(--accent-text)",
-    };
-  }
-  return {
-    backgroundColor: "var(--ok-tint)",
-    borderColor: "var(--ok-border)",
-    color: "var(--ok)",
-  };
+function statusTone(status: HandoffRecord["status"]): BadgeTone {
+  if (status === "QUEUED") return "warn";
+  if (status === "CLAIMED") return "accent";
+  return "ok";
 }
 
-export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDeskProps) {
+export const HandoffDesk = memo(function HandoffDesk({
+  handoffs,
+  busyId,
+  onClaim,
+  onResolve,
+}: HandoffDeskProps) {
   const [selectedId, setSelectedId] = useState<string | null>(handoffs[0]?.handoff_id ?? null);
   const [supervisorName, setSupervisorName] = useState("Jordan Hayes");
-  const [copiedRoom, setCopiedRoom] = useState<string | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => () => {
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-  }, []);
-
-  const active =
-    handoffs.find((h) => h.handoff_id === selectedId) ?? handoffs[0] ?? null;
+  const active = handoffs.find((h) => h.handoff_id === selectedId) ?? handoffs[0] ?? null;
+  const activeRoom =
+    active?.status === "CLAIMED"
+      ? active.conference_room ?? `aegis-handoff-${active.handoff_id}`
+      : null;
+  const { copiedId, copyError, copyAnnouncement, copy } = useClipboardFeedback(active?.handoff_id);
 
   const handleCopyRoom = async (room: string) => {
-    try {
-      await navigator.clipboard.writeText(room);
-      setCopiedRoom(room);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedRoom(null), 1500);
-    } catch {
-      // Clipboard may be unavailable outside HTTPS/localhost.
-    }
+    await copy(
+      room,
+      room,
+      `Conference room ${room}`,
+      `Could not copy conference room ${room}. Clipboard access is unavailable.`,
+    );
   };
 
   return (
-    <div className="grid min-h-[calc(100dvh-52px)] grid-cols-1 lg:grid-cols-[320px_1fr]">
+    <div className="grid min-h-0 flex-1 grid-cols-1 lg:h-full lg:grid-cols-[320px_1fr]">
       <aside
-        className="border-b lg:border-r lg:border-b-0"
-        style={{
-          backgroundColor: "var(--bg-rail)",
-          borderColor: "var(--border-rule)",
-        }}
+        className="ops-rail flex max-h-[36dvh] flex-col overflow-y-auto border-b lg:h-full lg:max-h-none lg:border-r lg:border-b-0"
         aria-label="Escalation queue"
       >
         <div
-          className="flex items-center justify-between border-b px-4 py-3"
+          className="flex shrink-0 items-center justify-between border-b px-4 py-3"
           style={{ borderColor: "var(--border-rule)" }}
         >
           <h1 className="text-[15px] font-semibold tracking-tight">Handoff Queue</h1>
@@ -79,40 +61,41 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
 
         {handoffs.length === 0 ? (
           <div className="space-y-2 p-4">
-            <UserCheck className="h-5 w-5" strokeWidth={1.5} style={{ color: "var(--text-muted)" }} aria-hidden="true" />
+            <UserCheck
+              className="h-5 w-5"
+              strokeWidth={1.5}
+              style={{ color: "var(--text-muted)" }}
+              aria-hidden="true"
+            />
             <p className="text-[13px] font-medium">Queue is clear</p>
             <p className="text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              High-value disputes (&gt;$2,500), 3x verification lockouts, and manual escalation requests appear here with full redacted context.
+              High-value disputes (&gt;$2,500), 3x verification lockouts, and manual escalation
+              requests appear here with full redacted context.
             </p>
           </div>
         ) : (
-          <ul className="divide-y" style={{ borderColor: "var(--border-rule)" }}>
+          <ul className="divide-y divide-[var(--border-rule)]">
             {handoffs.map((item) => {
               const selected = active?.handoff_id === item.handoff_id;
               return (
-                <li key={item.handoff_id}>
+                <li key={item.handoff_id} className="ops-virtual-item">
                   <button
                     type="button"
                     aria-current={selected ? "true" : undefined}
+                    data-active={selected}
                     onClick={() => setSelectedId(item.handoff_id)}
                     className="ops-transition ops-row-btn flex min-h-[44px] w-full flex-col gap-1.5 px-4 py-3 text-left"
-                    style={{
-                      backgroundColor: selected ? "var(--bg-surface)" : "transparent",
-                      boxShadow: selected ? "inset 0 0 0 1px var(--accent)" : "none",
-                    }}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-[13px] font-semibold">
                         {item.packet.customer_name}
                       </span>
-                      <span
-                        className="rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold"
-                        style={statusColors(item.status)}
-                      >
-                        {item.status}
-                      </span>
+                      <Badge tone={statusTone(item.status)}>{item.status}</Badge>
                     </div>
-                    <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    <div
+                      className="flex items-center justify-between text-[11px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
                       <span className="font-mono-tech">{item.handoff_id}</span>
                       <span>{item.reason_code.replaceAll("_", " ")}</span>
                     </div>
@@ -127,62 +110,36 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
         )}
       </aside>
 
-      <main id="main-content" tabIndex={-1} className="@container p-4 sm:p-5">
+      <main id="main-content" tabIndex={-1} className="@container min-h-0 p-4 sm:p-5 lg:h-full lg:overflow-y-auto">
         <div aria-live="polite" className="sr-only">
-          {copiedRoom ? `Conference room ${copiedRoom} copied.` : ""}
+          {copyAnnouncement}
         </div>
 
         {!active ? (
-          <div
-            className="rounded-[8px] border p-6"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-rule)",
-            }}
-          >
+          <div className="ops-card p-6">
             <p className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
-              Select an escalation from the queue or trigger a high-value dispute from the Call Simulator to inspect the specialist briefing packet.
+              Select an escalation from the queue or trigger a high-value dispute from the Call
+              Simulator to inspect the specialist briefing packet.
             </p>
           </div>
         ) : (
           <div className="mx-auto max-w-4xl space-y-5">
-            <div
-              className="flex flex-wrap items-start justify-between gap-4 rounded-[8px] border p-4"
-              style={{
-                backgroundColor: "var(--bg-surface)",
-                borderColor: "var(--border-rule)",
-              }}
-            >
+            <div className="ops-card flex flex-wrap items-start justify-between gap-4 p-4">
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-[18px] font-semibold tracking-tight">
                     {active.packet.customer_name}
                   </h2>
-                  <span
-                    className="rounded-[4px] border px-2 py-0.5 text-[11px] font-semibold"
-                    style={statusColors(active.status)}
-                  >
+                  <Badge tone={statusTone(active.status)} className="px-2 py-0.5">
                     {active.status}
-                  </span>
-                  <span
-                    className="font-mono-tech rounded-[4px] border px-2 py-0.5 text-[11px]"
-                    style={{
-                      backgroundColor:
-                        active.packet.verification_status === "VERIFIED"
-                          ? "var(--ok-tint)"
-                          : "var(--danger-tint)",
-                      borderColor:
-                        active.packet.verification_status === "VERIFIED"
-                          ? "var(--ok-border)"
-                          : "var(--danger-border)",
-                      color:
-                        active.packet.verification_status === "VERIFIED"
-                          ? "var(--ok)"
-                          : "var(--danger)",
-                    }}
+                  </Badge>
+                  <Badge
+                    tone={active.packet.verification_status === "VERIFIED" ? "ok" : "danger"}
+                    mono
+                    className="px-2 py-0.5"
                   >
                     {active.packet.verification_status}
-                  </span>
+                  </Badge>
                 </div>
                 <p className="font-mono-tech text-[12px]" style={{ color: "var(--text-secondary)" }}>
                   {active.handoff_id} · Call {active.call_sid} · {active.packet.caller_masked} · Risk{" "}
@@ -193,36 +150,40 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                     Claimed by {active.claimed_by}
                   </p>
                 )}
-                {active.status === "CLAIMED" && (() => {
-                  const room = active.conference_room ?? `aegis-handoff-${active.handoff_id}`;
-                  return (
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                {activeRoom && (
+                  <div className="min-w-0 space-y-1.5 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <p
-                        className="font-mono-tech text-[12px]"
+                        className="font-mono-tech min-w-0 break-all text-[12px]"
                         style={{ color: "var(--text-primary)" }}
                       >
-                        Conference Room: {room}
+                        Conference Room: {activeRoom}
                         {active.dial_status ? ` · ${active.dial_status}` : ""}
                       </p>
                       <button
                         type="button"
-                        onClick={() => void handleCopyRoom(room)}
-                        aria-label={`Copy conference room ${room}`}
-                        className="ops-transition ops-touch-target ops-btn-secondary inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-medium"
+                        onClick={() => void handleCopyRoom(activeRoom)}
+                        aria-label={`Copy conference room ${activeRoom}`}
+                        className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-medium"
                       >
-                        {copiedRoom === room ? (
+                        {copiedId === activeRoom ? (
                           <Check className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
                         ) : (
                           <Copy className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
                         )}
-                        <span>{copiedRoom === room ? "Copied" : "Copy Room"}</span>
+                        <span>{copiedId === activeRoom ? "Copied" : "Copy Room"}</span>
                       </button>
                     </div>
-                  );
-                })()}
+                    {copyError && (
+                      <div role="alert" className="ops-alert ops-alert-danger rounded-[6px]">
+                        {copyError}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="ops-no-print flex flex-wrap items-center gap-2">
                 {active.status === "QUEUED" && (
                   <>
                     <label className="sr-only" htmlFor="supervisor-name-input">
@@ -233,18 +194,15 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                       type="text"
                       value={supervisorName}
                       onChange={(e) => setSupervisorName(e.target.value)}
-                      className="ops-touch-target h-9 rounded-[6px] border px-2.5 text-[13px]"
-                      style={{
-                        backgroundColor: "var(--bg-canvas)",
-                        borderColor: "var(--border-rule)",
-                        color: "var(--text-primary)",
-                      }}
+                      className="ops-input ops-touch-target min-h-9 rounded-[6px] px-2.5 py-1.5"
                     />
                     <button
                       type="button"
                       disabled={busyId === active.handoff_id}
-                      onClick={() => onClaim(active.handoff_id, supervisorName.trim() || "On-Duty Lead")}
-                      className="ops-transition ops-touch-target ops-btn-primary inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
+                      onClick={() =>
+                        onClaim(active.handoff_id, supervisorName.trim() || "On-Duty Lead")
+                      }
+                      className="ops-transition ops-touch-target ops-btn-primary inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
                     >
                       <UserCheck className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
                       Claim Handoff
@@ -256,7 +214,7 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                     type="button"
                     disabled={busyId === active.handoff_id}
                     onClick={() => onResolve(active.handoff_id)}
-                    className="ops-transition ops-touch-target ops-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
+                    className="ops-transition ops-touch-target ops-btn-secondary inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
                   >
                     <CheckCircle2 className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
                     Resolve Escalation
@@ -266,15 +224,14 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
             </div>
 
             <div className="grid grid-cols-1 gap-4 @xl:grid-cols-2">
-              <section
-                className="space-y-2 rounded-[8px] border p-4"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  borderColor: "var(--border-rule)",
-                }}
-              >
+              <section className="ops-card space-y-2 p-4">
                 <div className="flex items-center gap-1.5">
-                  <ShieldAlert className="h-4 w-4" strokeWidth={1.6} style={{ color: "var(--warn)" }} aria-hidden="true" />
+                  <ShieldAlert
+                    className="h-4 w-4"
+                    strokeWidth={1.6}
+                    style={{ color: "var(--warn)" }}
+                    aria-hidden="true"
+                  />
                   <h3 className="text-[13px] font-semibold">Recommended Next Step</h3>
                 </div>
                 <p className="text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
@@ -286,13 +243,7 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                 </p>
               </section>
 
-              <section
-                className="space-y-2 rounded-[8px] border p-4"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  borderColor: "var(--border-rule)",
-                }}
-              >
+              <section className="ops-card space-y-2 p-4">
                 <h3 className="text-[13px] font-semibold">Executed Actions</h3>
                 {active.packet.executed_actions.length === 0 ? (
                   <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>
@@ -303,11 +254,7 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
                     {active.packet.executed_actions.map((act, idx) => (
                       <li
                         key={`${act}-${idx}`}
-                        className="font-mono-tech rounded-[5px] border px-2.5 py-1 text-[12px]"
-                        style={{
-                          backgroundColor: "var(--bg-rail)",
-                          borderColor: "var(--border-rule)",
-                        }}
+                        className="font-mono-tech ops-rail rounded-[5px] border px-2.5 py-1 text-[12px]"
                       >
                         {act}
                       </li>
@@ -317,21 +264,13 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
               </section>
             </div>
 
-            <section
-              className="rounded-[8px] border p-4"
-              style={{
-                backgroundColor: "var(--bg-surface)",
-                borderColor: "var(--border-rule)",
-              }}
-            >
+            <section className="ops-card p-4">
               <h3 className="pb-2 text-[13px] font-semibold">Redacted HandoffData Payload</h3>
               <pre
-                className="font-mono-tech overflow-x-auto rounded-[6px] border p-3 text-[11px] leading-relaxed"
-                style={{
-                  backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--border-rule)",
-                  color: "var(--text-secondary)",
-                }}
+                tabIndex={0}
+                aria-label="Redacted handoff payload JSON"
+                className="font-mono-tech ops-canvas overflow-x-auto rounded-[6px] border p-3 text-[11px] leading-relaxed"
+                style={{ borderColor: "var(--border-rule)", color: "var(--text-secondary)" }}
               >
                 {JSON.stringify(active.packet, null, 2)}
               </pre>
@@ -341,4 +280,4 @@ export function HandoffDesk({ handoffs, busyId, onClaim, onResolve }: HandoffDes
       </main>
     </div>
   );
-}
+});

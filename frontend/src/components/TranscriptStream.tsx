@@ -2,6 +2,7 @@
 
 import { memo } from "react";
 import { AlertOctagon, Clock, Scissors, ShieldX, Wrench } from "lucide-react";
+import { Badge, type BadgeTone } from "@/components/ui/Badge";
 import type { TurnRecord } from "@/lib/types";
 
 interface TranscriptStreamProps {
@@ -38,7 +39,7 @@ export const TranscriptStream = memo(function TranscriptStream({
           return (
             <li
               key={turn.id}
-              className="rounded-[6px] border px-3 py-2.5"
+              className="ops-virtual-item rounded-[6px] border px-3 py-2.5"
               style={{
                 backgroundColor: isUser ? "var(--bg-rail)" : "var(--bg-surface)",
                 borderColor: turn.interrupted ? "var(--warn-border)" : "var(--border-rule)",
@@ -77,16 +78,11 @@ export const TranscriptStream = memo(function TranscriptStream({
               <p className="max-w-[72ch] text-[13px] leading-relaxed">{turn.content}</p>
 
               {turn.interrupted && (
-                <div
-                  className="mt-2 flex flex-wrap items-center gap-1.5 rounded-[5px] border px-2 py-1 text-[11px] font-medium"
-                  style={{
-                    backgroundColor: "var(--warn-tint)",
-                    borderColor: "var(--warn-border)",
-                    color: "var(--warn)",
-                  }}
-                >
-                  <Scissors className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
-                  <span>Barge-in cut — truncated to exact heard utterance</span>
+                <div className="mt-2">
+                  <Badge tone="warn" className="px-2 py-1 font-medium whitespace-normal">
+                    <Scissors className="h-3 w-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+                    <span>Barge-in cut — truncated to exact heard utterance</span>
+                  </Badge>
                 </div>
               )}
 
@@ -97,42 +93,22 @@ export const TranscriptStream = memo(function TranscriptStream({
                       tool.policy_code === "POLICY_DENIED" ||
                       tool.policy_code === "ESCALATION_REQUIRED";
                     const failed = !tool.ok || tool.timed_out;
-                    const style: React.CSSProperties =
-                      denied || failed
-                        ? {
-                            backgroundColor: "var(--danger-tint)",
-                            borderColor: "var(--danger-border)",
-                            color: "var(--danger)",
-                          }
-                        : tool.filler_emitted
-                          ? {
-                              backgroundColor: "var(--warn-tint)",
-                              borderColor: "var(--warn-border)",
-                              color: "var(--warn)",
-                            }
-                          : {
-                              backgroundColor: "var(--ok-tint)",
-                              borderColor: "var(--ok-border)",
-                              color: "var(--ok)",
-                            };
+                    const tone: BadgeTone =
+                      denied || failed ? "danger" : tool.filler_emitted ? "warn" : "ok";
                     return (
-                      <span
-                        key={`${tool.tool_name}-${idx}`}
-                        className="font-mono-tech inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px]"
-                        style={style}
-                      >
+                      <Badge key={`${tool.tool_name}-${idx}`} tone={tone} mono className="px-2 py-0.5 font-normal whitespace-normal">
                         {denied ? (
-                          <ShieldX className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
+                          <ShieldX className="h-3 w-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
                         ) : failed ? (
-                          <AlertOctagon className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
+                          <AlertOctagon className="h-3 w-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
                         ) : tool.filler_emitted ? (
-                          <Clock className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
+                          <Clock className="h-3 w-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
                         ) : (
-                          <Wrench className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
+                          <Wrench className="h-3 w-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
                         )}
                         {tool.tool_name} · {tool.policy_code} · {Math.round(tool.duration_ms)} ms
                         {tool.filler_emitted ? " · filler" : ""}
-                      </span>
+                      </Badge>
                     );
                   })}
                 </div>

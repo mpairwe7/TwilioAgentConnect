@@ -1,11 +1,14 @@
 "use client";
 
+import { memo } from "react";
 import { AlertTriangle, CheckCircle2, CircleDot, Lock, PhoneForwarded, ShieldAlert } from "lucide-react";
+import { Badge } from "@/components/ui/Badge";
 import type { CallDetail } from "@/lib/types";
 
 interface GuardrailStepperProps {
   call: CallDetail;
   forcingHandoff: boolean;
+  disabled?: boolean;
   onForceHandoff: (callSid: string) => void;
 }
 
@@ -26,9 +29,10 @@ function resolveStageIndex(call: CallDetail): number {
   return 0;
 }
 
-export function GuardrailStepper({
+export const GuardrailStepper = memo(function GuardrailStepper({
   call,
   forcingHandoff,
+  disabled = false,
   onForceHandoff,
 }: GuardrailStepperProps) {
   const activeIdx = resolveStageIndex(call);
@@ -37,11 +41,7 @@ export function GuardrailStepper({
 
   return (
     <section
-      className="@container border-b px-4 py-3"
-      style={{
-        backgroundColor: "var(--bg-surface)",
-        borderColor: "var(--border-rule)",
-      }}
+      className="@container ops-surface border-b px-4 py-3"
       aria-label="Deterministic guardrail state"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -50,67 +50,40 @@ export function GuardrailStepper({
             <h1 className="text-[16px] font-semibold tracking-tight">
               {call.customer_name ?? "Unidentified Caller"}
             </h1>
-            <span
-              className="font-mono-tech rounded-[4px] border px-1.5 py-0.5 text-[11px]"
-              style={{
-                backgroundColor: "var(--bg-rail)",
-                borderColor: "var(--border-rule)",
-                color: "var(--text-secondary)",
-              }}
-            >
+            <Badge tone="neutral" mono>
               {call.caller_masked}
-            </span>
-            <span
-              className="font-mono-tech rounded-[4px] border px-1.5 py-0.5 text-[11px]"
-              style={{
-                backgroundColor: "var(--bg-rail)",
-                borderColor: "var(--border-rule)",
-                color: "var(--text-muted)",
-              }}
-            >
+            </Badge>
+            <Badge tone="neutral" mono>
               {call.call_sid}
-            </span>
+            </Badge>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span
-            className="font-mono-tech inline-flex items-center gap-1 rounded-[5px] border px-2 py-1 text-[11px] font-medium"
-            style={{
-              backgroundColor: highRisk ? "var(--danger-tint)" : "var(--bg-rail)",
-              borderColor: highRisk ? "var(--danger-border)" : "var(--border-rule)",
-              color: highRisk ? "var(--danger)" : "var(--text-secondary)",
-            }}
-          >
+          <Badge tone={highRisk ? "danger" : "neutral"} mono className="px-2 py-1">
             {highRisk ? (
               <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
             ) : null}
             Risk {guardrail.risk_score}/100
-          </span>
+          </Badge>
 
-          <span
-            className="font-mono-tech inline-flex items-center gap-1 rounded-[5px] border px-2 py-1 text-[11px] font-medium"
-            style={{
-              backgroundColor:
-                guardrail.pii_redaction_count > 0 ? "var(--warn-tint)" : "var(--bg-rail)",
-              borderColor:
-                guardrail.pii_redaction_count > 0 ? "var(--warn-border)" : "var(--border-rule)",
-              color:
-                guardrail.pii_redaction_count > 0 ? "var(--warn)" : "var(--text-secondary)",
-            }}
+          <Badge
+            tone={guardrail.pii_redaction_count > 0 ? "warn" : "neutral"}
+            mono
+            className="px-2 py-1"
           >
             {guardrail.pii_redaction_count > 0 ? (
               <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
             ) : null}
             {guardrail.pii_redaction_count} PCI redacted
-          </span>
+          </Badge>
 
           {call.status === "LIVE" && (
             <button
               type="button"
-              disabled={forcingHandoff}
+              disabled={forcingHandoff || disabled}
               onClick={() => onForceHandoff(call.call_sid)}
-              className="ops-transition ops-touch-target ops-btn-primary inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
+              className="ops-transition ops-touch-target ops-btn-primary ops-no-print inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
             >
               <PhoneForwarded className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
               <span>{forcingHandoff ? "Transferring…" : "Force Handoff"}</span>
@@ -128,7 +101,7 @@ export function GuardrailStepper({
           const current = idx === activeIdx;
           const stateLabel = current ? "current" : completed ? "completed" : "pending";
           const borderColor = current
-            ? "var(--accent)"
+            ? "var(--accent-border-control)"
             : completed
               ? "var(--ok-border)"
               : "var(--border-rule)";
@@ -146,6 +119,7 @@ export function GuardrailStepper({
           return (
             <li
               key={step.id}
+              data-state={stateLabel}
               aria-current={current ? "step" : undefined}
               className="flex items-center gap-2 rounded-[6px] border px-2.5 py-1.5 text-[12px] font-medium"
               style={{
@@ -174,20 +148,12 @@ export function GuardrailStepper({
             Authority locks:
           </span>
           {guardrail.active_locks.map((lock) => (
-            <span
-              key={lock}
-              className="font-mono-tech rounded-[4px] border px-1.5 py-0.5 text-[11px]"
-              style={{
-                backgroundColor: "var(--bg-rail)",
-                borderColor: "var(--border-rule)",
-                color: "var(--text-secondary)",
-              }}
-            >
+            <Badge key={lock} tone="neutral" mono>
               {lock}
-            </span>
+            </Badge>
           ))}
         </div>
       )}
     </section>
   );
-}
+});
