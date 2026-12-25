@@ -12,6 +12,8 @@ import asyncpg
 from voice_agent.security.credentials import hash_secret
 from voice_agent.security.redaction import PIIRedactor
 
+WIRE_FRAME_DISPLAY_LIMIT = 120
+
 SEED_CUSTOMERS: list[dict[str, Any]] = [
     {
         "customer_id": "cust_maya_lin",
@@ -405,6 +407,10 @@ class DurableStore(Protocol):
 
     async def get_call_detail(self, call_sid: str) -> dict[str, Any] | None: ...
 
+    async def list_all_wire_frames(self, call_sid: str) -> list[dict[str, Any]]: ...
+
+    async def has_handoff_for_call(self, call_sid: str) -> bool: ...
+
     async def get_customer_by_phone(self, phone: str) -> dict[str, Any] | None: ...
 
     async def list_transactions(self, customer_id: str) -> list[dict[str, Any]]: ...
@@ -451,6 +457,8 @@ class DurableStore(Protocol):
     async def save_eval_run(self, eval_run: dict[str, Any]) -> None: ...
 
     async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]: ...
+
+    async def get_ops_audit_counts(self) -> dict[str, int]: ...
 
     async def close(self) -> None: ...
 
@@ -682,8 +690,8 @@ class SQLiteDurableStore:
         ).fetchall()
         frame_rows = await (
             await conn.execute(
-                "SELECT * FROM wire_frames WHERE call_sid = ? ORDER BY id DESC LIMIT 120",
-                (call_sid,),
+                "SELECT * FROM wire_frames WHERE call_sid = ? ORDER BY id DESC LIMIT ?",
+                (call_sid, WIRE_FRAME_DISPLAY_LIMIT),
             )
         ).fetchall()
         detail = _map_call_summary(row)
@@ -692,6 +700,23 @@ class SQLiteDurableStore:
         detail["wire_frames"] = [_map_frame(f) for f in reversed(list(frame_rows))]
         detail["memory_entries"] = await self.list_memory(str(row["caller_phone"]))
         return detail
+
+    async def list_all_wire_frames(self, call_sid: str) -> list[dict[str, Any]]:
+        conn = await self._get_conn()
+        frame_rows = await (
+            await conn.execute(
+                "SELECT * FROM wire_frames WHERE call_sid = ? ORDER BY id ASC",
+                (call_sid,),
+            )
+        ).fetchall()
+        return [_map_frame(f) for f in frame_rows]
+
+    async def has_handoff_for_call(self, call_sid: str) -> bool:
+        conn = await self._get_conn()
+        row = await (
+            await conn.execute("SELECT 1 FROM handoffs WHERE call_sid = ? LIMIT 1", (call_sid,))
+        ).fetchone()
+        return row is not None
 
     async def get_customer_by_phone(self, phone: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
@@ -972,6 +997,20 @@ class SQLiteDurableStore:
         ).fetchall()
         return [_map_eval_run(r) for r in rows]
 
+    async def get_ops_audit_counts(self) -> dict[str, int]:
+        conn = await self._get_conn()
+        rows = await (
+            await conn.execute(
+                """
+                SELECT event_type, COUNT(*) AS cnt
+                FROM audit_events
+                WHERE event_type IN ('POLICY_DENIED', 'PROVIDER_FAILOVER', 'BARGE_IN')
+                GROUP BY event_type
+                """
+            )
+        ).fetchall()
+        return {str(r["event_type"]): int(r["cnt"]) for r in rows}
+
     async def close(self) -> None:
         if self._conn is not None:
             await self._conn.close()
@@ -1193,8 +1232,9 @@ class PostgresDurableStore:
                 "SELECT * FROM audit_events WHERE call_sid = $1 ORDER BY id DESC", call_sid
             )
             frame_rows = await conn.fetch(
-                "SELECT * FROM wire_frames WHERE call_sid = $1 ORDER BY id DESC LIMIT 120",
+                "SELECT * FROM wire_frames WHERE call_sid = $1 ORDER BY id DESC LIMIT $2",
                 call_sid,
+                WIRE_FRAME_DISPLAY_LIMIT,
             )
         detail = _map_call_summary(row)
         detail["turns"] = [_map_turn(t) for t in turns_rows]
@@ -1202,6 +1242,23 @@ class PostgresDurableStore:
         detail["wire_frames"] = [_map_frame(f) for f in reversed(list(frame_rows))]
         detail["memory_entries"] = await self.list_memory(str(row["caller_phone"]))
         return detail
+
+    async def list_all_wire_frames(self, call_sid: str) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            frame_rows = await conn.fetch(
+                "SELECT * FROM wire_frames WHERE call_sid = $1 ORDER BY id ASC",
+                call_sid,
+            )
+        return [_map_frame(f) for f in frame_rows]
+
+    async def has_handoff_for_call(self, call_sid: str) -> bool:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT 1 FROM handoffs WHERE call_sid = $1 LIMIT 1", call_sid
+            )
+        return row is not None
 
     async def get_customer_by_phone(self, phone: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
@@ -1477,6 +1534,19 @@ class PostgresDurableStore:
                 "SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT $1", limit
             )
         return [_map_eval_run(r) for r in rows]
+
+    async def get_ops_audit_counts(self) -> dict[str, int]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT event_type, COUNT(*) AS cnt
+                FROM audit_events
+                WHERE event_type IN ('POLICY_DENIED', 'PROVIDER_FAILOVER', 'BARGE_IN')
+                GROUP BY event_type
+                """
+            )
+        return {str(r["event_type"]): int(r["cnt"]) for r in rows}
 
     async def close(self) -> None:
         if self._pool is not None:

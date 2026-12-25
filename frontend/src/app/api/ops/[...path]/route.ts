@@ -16,6 +16,7 @@ function getBackendBase(): string {
 
 const ALLOWED_GET_ROUTES = [
   /^system\/status$/,
+  /^system\/twiml-preview$/,
   /^calls$/,
   /^calls\/[A-Za-z0-9_-]+$/,
   /^handoffs$/,

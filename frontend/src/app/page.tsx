@@ -9,6 +9,7 @@ import { EvalLab } from "@/components/EvalLab";
 import { GuardrailStepper } from "@/components/GuardrailStepper";
 import { HandoffDesk } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
+import { OpsSlaBar } from "@/components/OpsSlaBar";
 import { TopBar, type ActiveTab } from "@/components/TopBar";
 import { TranscriptStream } from "@/components/TranscriptStream";
 import { ApiError, api, useOpsStream } from "@/lib/api";
@@ -601,7 +602,9 @@ export default function CommandCenterPage() {
       ) : (
         <>
           {activeTab === "ops" && (
-        <div className="flex flex-col lg:flex-row">
+        <div className="flex flex-col">
+          <OpsSlaBar status={status} />
+          <div className="flex flex-col lg:flex-row">
           <CallRoster
             calls={calls}
             selectedCallSid={selectedCallSid}
@@ -682,6 +685,7 @@ export default function CommandCenterPage() {
               </div>
             )}
           </main>
+          </div>
         </div>
       )}
 

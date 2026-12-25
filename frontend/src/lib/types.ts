@@ -33,8 +33,10 @@ export interface LatencyMetrics {
 }
 
 export interface ToolEvent {
+  execution_id?: string;
   tool_name: string;
   ok: boolean;
+  mutated?: boolean;
   policy_code: string;
   duration_ms: number;
   filler_emitted: boolean;
@@ -97,11 +99,65 @@ export interface CallSummary {
   ended_at: string | null;
 }
 
+export interface ComplianceCheck {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface RiskSignal {
+  code: string;
+  label: string;
+  severity: "INFO" | "WARN" | "HIGH";
+}
+
+export interface CallIntelligence {
+  summary: string;
+  compliance_score: number;
+  compliance_checks: ComplianceCheck[];
+  risk_signals: RiskSignal[];
+  caller_sentiment: "URGENT" | "CONCERNED" | "CALM";
+  resolution_outcome:
+    | "WARM_HANDOFF_QUEUED"
+    | "HANDOFF_INCOMPLETE"
+    | "CONTAINED_AUTOMATED"
+    | "IN_PROGRESS"
+    | "DISCONNECTED_RECOVERABLE"
+    | "DISCONNECTED_UNRESOLVED"
+    | "CLOSED_UNRESOLVED";
+  key_metrics: {
+    turn_count: number;
+    avg_ttft_ms: number | null;
+    p95_ttft_ms: number | null;
+    pii_redactions: number;
+    policy_blocks: number;
+    barge_ins: number;
+    failovers: number;
+  };
+}
+
+export interface TwimlPreview {
+  twiml: string;
+  websocket_url: string;
+  handoff_webhook_url: string;
+  tac_mode: string;
+  tac_sdk_version: string;
+  stt_provider: string;
+  stt_fallback_provider: string;
+  tts_provider: string;
+  tts_voice: string;
+  tts_fallback_provider?: string;
+  tts_fallback_voice?: string;
+  languages: string[];
+}
+
 export interface CallDetail extends CallSummary {
   turns: TurnRecord[];
   audit_events: AuditEvent[];
   wire_frames: RelayWireFrame[];
   memory_entries: MemoryEntry[];
+  intelligence?: CallIntelligence;
 }
 
 export interface HandoffPacket {
@@ -150,6 +206,12 @@ export interface SystemStatus {
   active_calls: number;
   total_calls: number;
   queued_handoffs: number;
+  handoff_total?: number;
+  pii_redactions_total?: number;
+  policy_denials_total?: number;
+  provider_failovers_total?: number;
+  barge_ins_total?: number;
+  sla_compliance_pct?: number | null;
   draining: boolean;
   p50_ttft_ms: number | null;
   p95_ttft_ms: number | null;

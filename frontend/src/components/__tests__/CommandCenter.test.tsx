@@ -7,6 +7,7 @@ import { EvalLab } from "@/components/EvalLab";
 import { GuardrailStepper } from "@/components/GuardrailStepper";
 import { HandoffDesk } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
+import { OpsSlaBar } from "@/components/OpsSlaBar";
 import { TopBar } from "@/components/TopBar";
 import { TranscriptStream } from "@/components/TranscriptStream";
 import CommandCenterPage from "@/app/page";
@@ -476,15 +477,83 @@ describe("Aegis Voice Command Center components", () => {
     );
   });
 
-  it("supports W3C APG keyboard navigation and tabpanel linkage in ContextInspector", () => {
-    render(<ContextInspector call={MOCK_CALL} />);
+  it("supports W3C APG keyboard navigation and tabpanel linkage in ContextInspector", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <ContextInspector
+        call={{
+          ...MOCK_CALL,
+          intelligence: {
+            summary: "Maya Lin completed 2 turns with card frozen.",
+            compliance_score: 100,
+            compliance_checks: [
+              {
+                id: "disclosure_delivered",
+                label: "Recorded-call disclosure delivered",
+                passed: true,
+                detail: "Delivered before sensitive actions",
+              },
+              {
+                id: "latency_within_sla",
+                label: "P95 TTFT within 500 ms budget",
+                passed: false,
+                detail: "P95 620.0 ms",
+              },
+            ],
+            risk_signals: [
+              {
+                code: "PROMPT_INJECTION_BLOCKED",
+                label: "Authority lock blocked 1 prompt/tool attempt(s)",
+                severity: "HIGH",
+              },
+            ],
+            caller_sentiment: "CONCERNED",
+            resolution_outcome: "WARM_HANDOFF_QUEUED",
+            key_metrics: {
+              turn_count: 2,
+              avg_ttft_ms: 120,
+              p95_ttft_ms: 120,
+              pii_redactions: 1,
+              policy_blocks: 1,
+              barge_ins: 0,
+              failovers: 0,
+            },
+          },
+        }}
+      />,
+    );
     const memoryTab = screen.getByRole("tab", { name: /memory/i });
+    const intelligenceTab = screen.getByRole("tab", { name: /intelligence/i });
     const auditTab = screen.getByRole("tab", { name: /audit log/i });
     const wireTab = screen.getByRole("tab", { name: /wire frames/i });
 
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", memoryTab.id);
 
     fireEvent.keyDown(memoryTab, { key: "ArrowRight" });
+    expect(intelligenceTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", intelligenceTab.id);
+    expect(screen.getByText("Compliance 100/100")).toBeInTheDocument();
+    expect(screen.getByText("Passed")).toBeInTheDocument();
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+    expect(screen.getByText("PROMPT_INJECTION_BLOCKED")).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /copy briefing/i }));
+    });
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("Compliance: 100/100"));
+
+    writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^copied$/i }));
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Could not copy intelligence briefing/i,
+    );
+
+    fireEvent.keyDown(intelligenceTab, { key: "ArrowRight" });
     expect(auditTab).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", auditTab.id);
 
@@ -728,6 +797,346 @@ describe("Aegis Voice Command Center components", () => {
       expect(await screen.findByRole("heading", { name: "Operator Sign-In" })).toBeInTheDocument();
       expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument();
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders OpsSlaBar KPIs, fetches TwiML preview on expand, and surfaces copy errors", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          twiml: '<Response><Connect><ConversationRelay url="wss://demo"/></Connect></Response>',
+          websocket_url: "wss://demo/ws/conversation-relay",
+          handoff_webhook_url: "https://demo/webhooks/handoff",
+          tac_mode: "simulator",
+          tac_sdk_version: "2.8.0",
+          stt_provider: "deepgram",
+          stt_fallback_provider: "google",
+          tts_provider: "elevenlabs",
+          tts_voice: "Jessica-flash_v2_5",
+          languages: ["en-US", "es-US", "fr-FR"],
+        }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(
+        <OpsSlaBar
+          status={{
+            service: "aegis-voice",
+            region: "us1",
+            tac_sdk_version: "2.8.0",
+            tac_mode: "simulator",
+            twilio_configured: false,
+            stt_provider: "deepgram",
+            stt_fallback_provider: "google",
+            tts_provider: "elevenlabs",
+            tts_voice: "Jessica-flash_v2_5",
+            llm_provider: "mock",
+            hot_state_backend: "in_memory",
+            durable_backend: "sqlite",
+            active_calls: 1,
+            total_calls: 3,
+            queued_handoffs: 1,
+            handoff_total: 2,
+            pii_redactions_total: 4,
+            policy_denials_total: 2,
+            provider_failovers_total: 1,
+            barge_ins_total: 3,
+            sla_compliance_pct: 96.4,
+            draining: false,
+            p50_ttft_ms: 42,
+            p95_ttft_ms: 190,
+            ttft_budget_ms: 500,
+            ttft_warn_ms: 700,
+            tool_filler_delay_ms: 450,
+            tool_timeout_ms: 1800,
+          }}
+        />,
+      );
+      expect(screen.getByText("SLA 96.4%")).toBeInTheDocument();
+      const toggle = screen.getByRole("button", { name: /inspect twiml/i });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await act(async () => {
+        fireEvent.click(toggle);
+      });
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(await screen.findByText(/<ConversationRelay/)).toBeInTheDocument();
+      expect(screen.getByText(/en-US, es-US, fr-FR/)).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /copy twiml/i }));
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent(/Could not copy TwiML/i);
+      expect(screen.getByText(/<ConversationRelay/)).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("supports SIM-Swap preset, failover/language config-updated, voice fallback, and 30s judge demo", async () => {
+    const sentFrames: Array<Record<string, unknown>> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = vi.fn((raw: string) => {
+        sentFrames.push(JSON.parse(raw) as Record<string, unknown>);
+      });
+      close = vi.fn();
+      constructor() {
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      render(<CallSimulator onCallStarted={vi.fn()} />);
+      expect(screen.getByRole("button", { name: /sim-swap account takeover/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /voice mic/i })).toBeDisabled();
+
+      fireEvent.click(screen.getByRole("button", { name: /run live judge demo/i }));
+      expect(await screen.findByRole("button", { name: /stop demo/i })).toBeInTheDocument();
+      await vi.waitFor(() =>
+        expect(sentFrames.some((f) => f.type === "setup")).toBe(true),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /trigger stt failover/i }));
+      fireEvent.change(screen.getByLabelText("Voice language"), { target: { value: "es-US" } });
+      expect(
+        sentFrames.some((f) => f.type === "config-updated" && f.transcriptionProvider === "google"),
+      ).toBe(true);
+      expect(
+        sentFrames.some((f) => f.type === "config-updated" && f.language === "es-US"),
+      ).toBe(true);
+
+      fireEvent.click(screen.getByRole("button", { name: /stop demo/i }));
+      expect(screen.getByRole("button", { name: /run live judge demo/i })).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies pre-selected language on connect, resets voice on restart, flushes end speech, and supports playback barge-in", async () => {
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const sockets: Array<{
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = vi.fn((raw: string) => {
+        sentFrames.push(JSON.parse(raw) as Record<string, unknown>);
+      });
+      close = vi.fn();
+      constructor() {
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+
+    const spokenUtterances: Array<{
+      text: string;
+      onstart: (() => void) | null;
+      onboundary: ((ev: { charIndex: number }) => void) | null;
+      onend: (() => void) | null;
+      onerror: (() => void) | null;
+    }> = [];
+    const synthCancel = vi.fn();
+    const synthSpeak = vi.fn((utt: (typeof spokenUtterances)[number]) => {
+      spokenUtterances.push(utt);
+    });
+    class MockUtterance {
+      text: string;
+      lang = "en-US";
+      rate = 1;
+      onstart: (() => void) | null = null;
+      onboundary: ((ev: { charIndex: number }) => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+
+    const recognitions: Array<{
+      stop: ReturnType<typeof vi.fn>;
+      onresult: ((ev: unknown) => void) | null;
+    }> = [];
+    class MockSpeechRecognition {
+      lang = "en-US";
+      continuous = true;
+      interimResults = true;
+      onresult: ((ev: unknown) => void) | null = null;
+      onspeechstart: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onend: (() => void) | null = null;
+      start = vi.fn();
+      stop = vi.fn();
+      constructor() {
+        recognitions.push(this);
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal("SpeechSynthesisUtterance", MockUtterance);
+    Object.defineProperty(window, "speechSynthesis", {
+      value: { speak: synthSpeak, cancel: synthCancel },
+      configurable: true,
+    });
+    Object.defineProperty(window, "SpeechRecognition", {
+      value: MockSpeechRecognition,
+      configurable: true,
+    });
+
+    try {
+      render(<CallSimulator onCallStarted={vi.fn()} />);
+      fireEvent.change(screen.getByLabelText("Voice language"), { target: { value: "es-US" } });
+      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+
+      await vi.waitFor(() =>
+        expect(
+          sentFrames.some((f) => f.type === "config-updated" && f.language === "es-US"),
+        ).toBe(true),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /speak responses/i }));
+      fireEvent.click(screen.getByRole("button", { name: /voice mic/i }));
+      const firstRec = recognitions[0];
+      expect(firstRec).toBeDefined();
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "First sentence. Second sentence here",
+            last: true,
+          }),
+        });
+      });
+      expect(spokenUtterances.length).toBe(2);
+
+      await act(async () => {
+        spokenUtterances[0].onstart?.();
+        spokenUtterances[0].onend?.();
+        spokenUtterances[1].onstart?.();
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /interrupt \/ barge-in/i }));
+      });
+      expect(
+        sentFrames.some(
+          (f) => f.type === "interrupt" && f.utteranceUntilInterrupt === "First sentence.",
+        ),
+      ).toBe(true);
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "Unplayed final clause. ",
+            last: false,
+          }),
+        });
+      });
+      const beforeEmptyInterrupt = sentFrames.filter((f) => f.type === "interrupt").length;
+      const latestUtt = spokenUtterances[spokenUtterances.length - 1];
+      await act(async () => {
+        latestUtt.onstart?.();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /interrupt \/ barge-in/i }));
+      });
+      const interruptFrames = sentFrames.filter((f) => f.type === "interrupt");
+      expect(interruptFrames.length).toBe(beforeEmptyInterrupt + 1);
+      expect(interruptFrames[interruptFrames.length - 1].utteranceUntilInterrupt).toBe("");
+
+      const speakCountBeforeEnd = spokenUtterances.length;
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "Transferring you now.",
+            last: false,
+          }),
+        });
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "end",
+            handoffData: "{}",
+          }),
+        });
+      });
+      expect(spokenUtterances.length).toBe(speakCountBeforeEnd + 1);
+      expect(spokenUtterances[spokenUtterances.length - 1].text).toBe("Transferring you now.");
+
+      const cancelsBeforeRestart = synthCancel.mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: /restart call/i }));
+      expect(firstRec?.stop).toHaveBeenCalled();
+      expect(synthCancel.mock.calls.length).toBeGreaterThan(cancelsBeforeRestart);
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        sockets[1].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "Old turn sentence. ",
+            last: false,
+          }),
+        });
+      });
+      const oldUtt = spokenUtterances[spokenUtterances.length - 1];
+      await act(async () => {
+        oldUtt.onstart?.();
+        fireEvent.change(screen.getByLabelText("Caller utterance"), {
+          target: { value: "New turn prompt" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+      });
+      await act(async () => {
+        oldUtt.onend?.();
+      });
+      await act(async () => {
+        sockets[1].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "New turn reply. ",
+            last: false,
+          }),
+        });
+      });
+      const newUtt = spokenUtterances[spokenUtterances.length - 1];
+      await act(async () => {
+        newUtt.onstart?.();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /interrupt \/ barge-in/i }));
+      });
+      const finalInterrupt = sentFrames
+        .filter((f) => f.type === "interrupt")
+        .slice(-1)[0];
+      expect(finalInterrupt.utteranceUntilInterrupt).toBe("");
+    } finally {
+      delete (window as unknown as Record<string, unknown>).SpeechRecognition;
       vi.unstubAllGlobals();
     }
   });

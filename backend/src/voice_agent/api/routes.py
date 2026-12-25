@@ -6,7 +6,9 @@ from pydantic import BaseModel
 
 from voice_agent.evals.runner import compute_percentile, run_eval_suite
 from voice_agent.evals.scenarios import GOLDEN_SCENARIOS
+from voice_agent.intelligence import analyze_call
 from voice_agent.security.twilio_auth import verify_operator_api_key
+from voice_agent.tac_bridge import SUPPORTED_LANGUAGES
 
 router = APIRouter(prefix="/api", dependencies=[Depends(verify_operator_api_key)])
 
@@ -32,6 +34,16 @@ async def get_system_status(request: Request) -> dict[str, Any]:
     p95 = compute_percentile(ttft_values, 0.95)
     handoffs = await state.durable.list_handoffs()
     queued_handoffs = sum(1 for h in handoffs if h["status"] == "QUEUED")
+    audit_counts = await state.durable.get_ops_audit_counts()
+    pii_redactions_total = sum(
+        int((c.get("guardrail") or {}).get("pii_redaction_count") or 0) for c in calls
+    )
+    budget_ms = int(state.settings.ttft_budget_ms)
+    sla_compliance_pct = (
+        round(100.0 * sum(1 for v in ttft_values if v <= budget_ms) / len(ttft_values), 1)
+        if ttft_values
+        else None
+    )
     tac_info = state.tac_integration.status()
 
     return {
@@ -52,6 +64,12 @@ async def get_system_status(request: Request) -> dict[str, Any]:
         "active_calls": state.drain.active_count,
         "total_calls": len(calls),
         "queued_handoffs": queued_handoffs,
+        "handoff_total": len(handoffs),
+        "pii_redactions_total": pii_redactions_total,
+        "policy_denials_total": int(audit_counts.get("POLICY_DENIED", 0)),
+        "provider_failovers_total": int(audit_counts.get("PROVIDER_FAILOVER", 0)),
+        "barge_ins_total": int(audit_counts.get("BARGE_IN", 0)),
+        "sla_compliance_pct": sla_compliance_pct,
         "draining": state.drain.is_draining,
         "p50_ttft_ms": p50,
         "p95_ttft_ms": p95,
@@ -59,6 +77,26 @@ async def get_system_status(request: Request) -> dict[str, Any]:
         "ttft_warn_ms": state.settings.ttft_warn_ms,
         "tool_filler_delay_ms": state.settings.tool_filler_delay_ms,
         "tool_timeout_ms": state.settings.tool_timeout_ms,
+    }
+
+
+@router.get("/system/twiml-preview")
+async def get_twiml_preview(request: Request) -> dict[str, Any]:
+    state = request.app.state
+    tac_info = state.tac_integration.status()
+    return {
+        "twiml": state.tac_integration.build_conversation_relay_twiml(),
+        "websocket_url": state.settings.websocket_public_url,
+        "handoff_webhook_url": state.settings.handoff_webhook_url,
+        "tac_mode": tac_info.mode,
+        "tac_sdk_version": tac_info.sdk_version,
+        "stt_provider": tac_info.stt_provider,
+        "stt_fallback_provider": tac_info.stt_fallback_provider,
+        "tts_provider": tac_info.tts_provider,
+        "tts_voice": tac_info.tts_voice,
+        "tts_fallback_provider": tac_info.tts_fallback_provider,
+        "tts_fallback_voice": tac_info.tts_fallback_voice,
+        "languages": list(SUPPORTED_LANGUAGES),
     }
 
 
@@ -70,9 +108,22 @@ async def list_calls(request: Request, status_filter: str | None = None) -> dict
 
 @router.get("/calls/{call_sid}")
 async def get_call_detail(call_sid: str, request: Request) -> dict[str, Any]:
-    detail: dict[str, Any] | None = await request.app.state.durable.get_call_detail(call_sid)
+    state = request.app.state
+    detail: dict[str, Any] | None = await state.durable.get_call_detail(call_sid)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Call not found.")
+    all_wire_frames = await state.durable.list_all_wire_frames(call_sid)
+    has_handoff_record = await state.durable.has_handoff_for_call(call_sid)
+    is_active = call_sid in state.drain.active_call_sids
+    has_recovery_session = (await state.hot_state.get_session(call_sid)) is not None
+    detail["intelligence"] = analyze_call(
+        detail,
+        ttft_budget_ms=state.settings.ttft_budget_ms,
+        all_wire_frames=all_wire_frames,
+        is_active=is_active,
+        has_recovery_session=has_recovery_session,
+        has_handoff_record=has_handoff_record,
+    )
     return detail
 
 

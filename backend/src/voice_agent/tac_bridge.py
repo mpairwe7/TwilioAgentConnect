@@ -9,6 +9,8 @@ from tac.channels.voice.conversation_relay.twiml import generate_twiml
 
 from voice_agent.config import Settings
 
+SUPPORTED_LANGUAGES: tuple[str, ...] = ("en-US", "es-US", "fr-FR")
+
 
 @dataclass(frozen=True)
 class TACStatus:
@@ -30,24 +32,25 @@ def _attach_failover_element(
     stt_fallback: str,
     tts_fallback: str,
     tts_fallback_voice: str,
+    languages: tuple[str, ...] = SUPPORTED_LANGUAGES,
 ) -> str:
     root = ET.fromstring(twiml_xml)
     relay = root.find(".//ConversationRelay")
     if relay is None:
         return twiml_xml
-    target = relay.find("Language")
-    if target is None:
-        target = relay
-    if target.find("Failover") is None:
-        ET.SubElement(
-            target,
-            "Failover",
-            attrib={
-                "transcriptionProvider": stt_fallback,
-                "ttsProvider": tts_fallback,
-                "voice": tts_fallback_voice,
-            },
-        )
+    existing = relay.find("Failover")
+    if existing is not None:
+        relay.remove(existing)
+    failover = ET.SubElement(relay, "Failover")
+    for code in languages:
+        attrib = {
+            "code": code,
+            "transcriptionProvider": stt_fallback,
+            "ttsProvider": tts_fallback,
+        }
+        if code == "en-US" and tts_fallback_voice:
+            attrib["voice"] = tts_fallback_voice
+        ET.SubElement(failover, "Language", attrib=attrib)
     return '<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(root, encoding="unicode")
 
 
@@ -103,13 +106,15 @@ class TACIntegration:
             "dtmf_detection": True,
             "ignore_backchannel": True,
             "report_input_during_agent_speech": "any",
+            "events": "config-updated",
             "languages": [
                 {
-                    "code": "en-US",
+                    "code": code,
                     "transcription_provider": stt,
                     "tts_provider": self._settings.tts_provider,
                     "voice": self._settings.tts_voice,
                 }
+                for code in SUPPORTED_LANGUAGES
             ],
             "custom_parameters": {
                 "sttFallbackProvider": self._settings.stt_fallback_provider,
