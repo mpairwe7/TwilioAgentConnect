@@ -2,6 +2,11 @@
 
 High-stakes Twilio Agent Connect (TAC) & ConversationRelay Voice AI platform for **Card Fraud & Emergency Account Recovery**, paired with a real-time **Operations & Handoff Command Center**.
 
+**Live Demo (Vercel — Public Devpost Judge Demo Mode, zero keys required):**
+- **Command Center & Call Simulator**: https://aegis-voice-five.vercel.app
+- **FastAPI + TAC Runtime (Fluid Compute ASGI WebSockets)**: https://aegis-voice-api.vercel.app (`wss://aegis-voice-api.vercel.app/ws/conversation-relay`)
+- *Hosting note:* Vercel Hobby Fluid Compute caps single WebSocket connections at 300s, runs ephemeral `/tmp` SQLite, and keeps in-memory hot state / ops fanout / drain state per instance (public judge demo intentionally leaves `/api/*` and `/ws/ops` open without `OPERATOR_API_KEY`). To redeploy on Vercel, set backend env vars `APP_ENV=local`, `LLM_PROVIDER=mock`, `DATABASE_URL=sqlite:////tmp/aegis_voice.db` (four slashes), `TWILIO_VALIDATE_SIGNATURE=false`, `ALLOWED_ORIGINS=<frontend-url>`, `TWILIO_PUBLIC_DOMAIN=<backend-url>` and frontend env vars `APP_ENV=local`, `NEXT_PUBLIC_API_URL=<backend-url>`, `BACKEND_INTERNAL_URL=<backend-url>`, `OPS_TRUST_PROXY_HEADERS=true`. For long-lived multi-instance production telephony, deploy the AWS Fargate + Valkey + RDS PostgreSQL blueprint in `infra/aws/terraform/`.
+
 Grounded in Twilio's December 2026 Voice AI Reference Architecture:
 1. **Agentic where you can, deterministic where you must** — the LLM owns open conversation; a server-side finite-state machine (`GuardrailEngine`) owns disclosures, identity verification, and escalations.
 2. **Keep authority out of the model** — `AuthorityPolicy` deterministically gates every tool execution by FSM stage and risk tier.

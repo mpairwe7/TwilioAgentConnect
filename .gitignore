@@ -35,6 +35,8 @@ next-env.d.ts
 # Impeccable temp captures
 .impeccable/review/
 
+.vercel
+
 # OS / editors
 .DS_Store
 .vscode/
