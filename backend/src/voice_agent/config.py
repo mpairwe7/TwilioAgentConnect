@@ -1,13 +1,24 @@
+from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+REPO_ROOT = BACKEND_DIR.parent
+DEFAULT_ENV_FILES: tuple[Path, Path] = (REPO_ROOT / ".env", BACKEND_DIR / ".env")
+DEFAULT_WELCOME_GREETING = (
+    "Hello, you have reached Aegis Bank Fraud Protection. "
+    "This call is recorded for your security. "
+    "Please enter your four-digit PIN on your keypad, or tell me what suspicious activity you see."
+)
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=DEFAULT_ENV_FILES,
         env_file_encoding="utf-8",
+        env_ignore_empty=True,
         extra="ignore",
     )
 
@@ -36,11 +47,7 @@ class Settings(BaseSettings):
     tts_fallback_voice: str = "en-US-Neural2-F"
     llm_turn_timeout_seconds: float = Field(default=6.0, ge=0.5)
     max_ws_frame_bytes: int = Field(default=16384, ge=1024)
-    welcome_greeting: str = (
-        "Hello, you have reached Aegis Bank Fraud Protection. "
-        "This call is recorded for your security. "
-        "Please enter your four-digit PIN on your keypad, or tell me what suspicious activity you see."
-    )
+    welcome_greeting: str = DEFAULT_WELCOME_GREETING
 
     llm_provider: Literal["mock", "gemini", "openai", "anthropic"] = "mock"
     llm_model: str = ""
@@ -59,6 +66,74 @@ class Settings(BaseSettings):
     tool_filler_delay_ms: int = Field(default=450, ge=50)
     tool_timeout_ms: int = Field(default=1800, ge=100)
     drain_timeout_seconds: int = Field(default=20, ge=1)
+
+    @field_validator(
+        "app_env",
+        "region",
+        "allowed_origins",
+        "twilio_account_sid",
+        "twilio_auth_token",
+        "twilio_api_key",
+        "twilio_api_secret",
+        "twilio_specialist_phone",
+        "twilio_public_domain",
+        "twilio_conversation_service_sid",
+        "twilio_verify_service_sid",
+        "twilio_phone_number",
+        "operator_api_key",
+        "stt_provider",
+        "stt_fallback_provider",
+        "tts_provider",
+        "tts_voice",
+        "tts_fallback_provider",
+        "tts_fallback_voice",
+        "llm_provider",
+        "llm_model",
+        "gemini_api_key",
+        "openai_api_key",
+        "anthropic_api_key",
+        "redis_url",
+        "database_url",
+        mode="before",
+    )
+    @classmethod
+    def _strip_strings(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper() or "INFO"
+        return value
+
+    @field_validator("welcome_greeting", mode="before")
+    @classmethod
+    def _normalize_welcome_greeting(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or DEFAULT_WELCOME_GREETING
+        return value
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or "sqlite:///./data/aegis_voice.db"
+        return value
+
+    @field_validator("twilio_public_domain", mode="before")
+    @classmethod
+    def _normalize_public_domain(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or "http://localhost:8000"
+        return value
+
+    @field_validator("region", mode="before")
+    @classmethod
+    def _normalize_region(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or "us1"
+        return value
 
     @property
     def cors_origins(self) -> list[str]:

@@ -13,12 +13,16 @@ import type {
   TwimlPreview,
 } from "./types";
 
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8000";
+export function resolveApiBase(raw = process.env.NEXT_PUBLIC_API_URL): string {
+  return raw?.trim().replace(/\/+$/, "") || "http://127.0.0.1:8000";
+}
 
-export function toWsUrl(path: string): string {
-  const base = API_BASE.replace(/^http/, "ws");
-  return `${base}${path}`;
+export const API_BASE = resolveApiBase();
+
+export function toWsUrl(path: string, apiBase = API_BASE): string {
+  const base = resolveApiBase(apiBase).replace(/^http(s?)(?=:\/\/)/i, "ws$1");
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${base}${normalizedPath}`;
 }
 
 export class ApiError extends Error {

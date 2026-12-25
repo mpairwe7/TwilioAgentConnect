@@ -25,6 +25,16 @@ if [[ ! -d "${ROOT_DIR}/frontend/node_modules" ]]; then
   exit 1
 fi
 
+if [[ ! -f "${ROOT_DIR}/backend/.env" && ! -f "${ROOT_DIR}/.env" && -f "${ROOT_DIR}/backend/.env.example" ]]; then
+  install -m 600 "${ROOT_DIR}/backend/.env.example" "${ROOT_DIR}/backend/.env"
+  echo "Created backend/.env from backend/.env.example (mode 0600)."
+fi
+
+if [[ ! -f "${ROOT_DIR}/frontend/.env.local" && -f "${ROOT_DIR}/frontend/.env.example" ]]; then
+  install -m 600 "${ROOT_DIR}/frontend/.env.example" "${ROOT_DIR}/frontend/.env.local"
+  echo "Created frontend/.env.local from frontend/.env.example (mode 0600)."
+fi
+
 BACKEND_PID=""
 FRONTEND_PID=""
 
@@ -67,8 +77,13 @@ if [[ "${READY}" -ne 1 ]]; then
   exit 1
 fi
 
+EFFECTIVE_OPERATOR_API_KEY="$(cd "${ROOT_DIR}/backend" && "${ROOT_DIR}/backend/.venv/bin/python" -c 'from voice_agent.config import Settings; print(Settings().operator_api_key, end="")')"
+
 (
   cd "${ROOT_DIR}/frontend"
+  if [[ -n "${EFFECTIVE_OPERATOR_API_KEY}" ]]; then
+    export OPERATOR_API_KEY="${EFFECTIVE_OPERATOR_API_KEY}"
+  fi
   exec pnpm dev --hostname 127.0.0.1
 ) &
 FRONTEND_PID=$!

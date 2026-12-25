@@ -30,12 +30,25 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
-      APP_ENV: staging
-      REGION: us1
+      APP_ENV: ${APP_ENV:-staging}
+      REGION: ${REGION:-us1}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       REDIS_URL: redis://valkey:6379/0
       DATABASE_URL: postgresql://aegis:${POSTGRES_PASSWORD:-localdev-change-me}@postgres:5432/aegis_voice
-      ALLOWED_ORIGINS: http://localhost:3000
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-3600}
+      RATE_LIMIT_MAX_CALLS_PER_MINUTE: ${RATE_LIMIT_MAX_CALLS_PER_MINUTE:-20}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      STT_PROVIDER: ${STT_PROVIDER:-deepgram}
+      STT_FALLBACK_PROVIDER: ${STT_FALLBACK_PROVIDER:-google}
+      TTS_PROVIDER: ${TTS_PROVIDER:-elevenlabs}
+      TTS_VOICE: ${TTS_VOICE:-Jessica-flash_v2_5}
+      TTS_FALLBACK_PROVIDER: ${TTS_FALLBACK_PROVIDER:-google}
+      TTS_FALLBACK_VOICE: ${TTS_FALLBACK_VOICE:-en-US-Neural2-F}
+      WELCOME_GREETING: ${WELCOME_GREETING:-}
       LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_TURN_TIMEOUT_SECONDS: ${LLM_TURN_TIMEOUT_SECONDS:-6.0}
+      MAX_WS_FRAME_BYTES: ${MAX_WS_FRAME_BYTES:-16384}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -44,11 +57,17 @@ services:
       TWILIO_API_KEY: ${TWILIO_API_KEY:-}
       TWILIO_API_SECRET: ${TWILIO_API_SECRET:-}
       TWILIO_PHONE_NUMBER: ${TWILIO_PHONE_NUMBER:-}
+      TWILIO_SPECIALIST_PHONE: ${TWILIO_SPECIALIST_PHONE:-}
       TWILIO_CONVERSATION_SERVICE_SID: ${TWILIO_CONVERSATION_SERVICE_SID:-}
       TWILIO_VERIFY_SERVICE_SID: ${TWILIO_VERIFY_SERVICE_SID:-}
       TWILIO_VALIDATE_SIGNATURE: ${TWILIO_VALIDATE_SIGNATURE:-false}
       OPERATOR_API_KEY: ${OPERATOR_API_KEY:-local-compose-change-me}
       TWILIO_PUBLIC_DOMAIN: ${TWILIO_PUBLIC_DOMAIN:-http://localhost:8000}
+      TTFT_BUDGET_MS: ${TTFT_BUDGET_MS:-500}
+      TTFT_WARN_MS: ${TTFT_WARN_MS:-700}
+      TOOL_FILLER_DELAY_MS: ${TOOL_FILLER_DELAY_MS:-450}
+      TOOL_TIMEOUT_MS: ${TOOL_TIMEOUT_MS:-1800}
+      DRAIN_TIMEOUT_SECONDS: ${DRAIN_TIMEOUT_SECONDS:-20}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -62,13 +81,17 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:8000
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     restart: unless-stopped
     environment:
+      APP_ENV: ${APP_ENV:-staging}
       BACKEND_INTERNAL_URL: http://backend:8000
       OPERATOR_API_KEY: ${OPERATOR_API_KEY:-local-compose-change-me}
       CONSOLE_AUTH_TOKEN: ${CONSOLE_AUTH_TOKEN:-}
       OPS_PROXY_TRUST_UPSTREAM_AUTH: ${OPS_PROXY_TRUST_UPSTREAM_AUTH:-false}
+      OPS_UPSTREAM_AUTH_HEADER: ${OPS_UPSTREAM_AUTH_HEADER:-}
+      OPS_TRUST_PROXY_HEADERS: ${OPS_TRUST_PROXY_HEADERS:-false}
+      PUBLIC_APP_ORIGIN: ${PUBLIC_APP_ORIGIN:-}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

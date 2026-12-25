@@ -6,6 +6,11 @@ Zero-trust voice AI fraud concierge on Twilio Agent Connect & ConversationRelay�
 ## Track
 **Track 1: The Voice AI Agent** — High-stakes utility phone agent for Card Fraud & Emergency Account Recovery.
 
+## Live Demo (Vercel Deployment)
+- **Command Center & Simulator**: https://aegis-voice-five.vercel.app (zero-credential judge demo mode, no sign-in wall)
+- **FastAPI + TAC Backend (Fluid Compute ASGI WebSockets)**: https://aegis-voice-api.vercel.app (`wss://aegis-voice-api.vercel.app/ws/conversation-relay`)
+- **Production note**: Vercel Hobby Fluid Compute caps individual WebSocket connections at 300s, runs ephemeral `/tmp` SQLite, and keeps in-memory hot state/ops/drain per instance (public judge demo intentionally leaves `/api/*` and `/ws/ops` open without `OPERATOR_API_KEY`). For persistent multi-instance production telephony, deploy the included multi-AZ AWS Fargate + ElastiCache Valkey + RDS PostgreSQL Terraform blueprint.
+
 ## Inspiration
 Most hackathon voice agents are thin LLM wrappers over TTS: they hallucinate permissions, leak card numbers spoken aloud into logs, freeze silently when a CRM API slows down, or drop the caller on an error. Banking fraud hotlines cannot tolerate any of those failure modes. We built **Aegis Voice** directly around Twilio's December 2026 Voice AI Reference Architecture: *agentic where you can, deterministic where you must*.
 
@@ -29,7 +34,7 @@ Most hackathon voice agents are thin LLM wrappers over TTS: they hallucinate per
 - **Browser audio barge-in without telephony creds**: We built `useBrowserVoice` using progressive-enhancement Web Speech APIs with sentence-clause streaming and `onspeechstart` cancellation sending real `interrupt` frames with the exact spoken prefix.
 
 ## Accomplishments That We're Proud Of
-- **52/52** backend unit/integration tests passing with `mypy --strict` (0 issues across 39 source files) and **31/31** frontend tests passing.
+- **59/59** backend unit/integration tests passing with `mypy --strict` (0 issues across 39 source files) and **33/33** frontend tests passing.
 - **6/6 (100%)** golden ConversationRelay WebSocket evals and **5/5** live blast-radius safety invariants verified.
 - **0.086 ms** bare mock LLM vs **22.075 ms/turn** full runtime median delta (7 alternating A/B pairs, `errors=0`, local in-process ASGI + `:memory:` `aiosqlite`).
 - Hardened WCAG 2.2 AA design system (verified contrast ratios, forced-colors, reduced-motion, `44×44px` coarse-pointer targets, Label in Name, W3C APG tabs).

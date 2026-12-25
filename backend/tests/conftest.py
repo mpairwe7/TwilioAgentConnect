@@ -1,34 +1,29 @@
+import os
 from typing import Any
 
 import pytest
 
 from voice_agent.config import Settings, isolated_mock_settings
 
-_ISOLATED_ENV_VARS = (
-    "APP_ENV",
-    "LLM_PROVIDER",
-    "DATABASE_URL",
-    "REDIS_URL",
-    "TWILIO_ACCOUNT_SID",
-    "TWILIO_AUTH_TOKEN",
-    "TWILIO_API_KEY",
-    "TWILIO_API_SECRET",
-    "TWILIO_VALIDATE_SIGNATURE",
-    "TWILIO_CONVERSATION_SERVICE_SID",
-    "TWILIO_VERIFY_SERVICE_SID",
-    "TWILIO_PHONE_NUMBER",
-    "TWILIO_SPECIALIST_PHONE",
-    "OPERATOR_API_KEY",
-    "GEMINI_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-)
+_ISOLATED_ENV_VARS: tuple[str, ...] = tuple(name.upper() for name in Settings.model_fields)
+
+
+def _clear_settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_names = set(_ISOLATED_ENV_VARS)
+    for key in list(os.environ):
+        if key.upper() in target_names:
+            monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tests_from_local_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    _clear_settings_env(monkeypatch)
 
 
 @pytest.fixture
 def mock_settings(monkeypatch: pytest.MonkeyPatch) -> Any:
-    for var in _ISOLATED_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
+    _clear_settings_env(monkeypatch)
 
     def _build(**overrides: Any) -> Settings:
         return isolated_mock_settings(**overrides)
