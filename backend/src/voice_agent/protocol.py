@@ -108,8 +108,11 @@ class SendDigitsMessage(BaseModel):
 
 
 class LanguageMessage(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     type: Literal["language"] = "language"
-    language: str
+    tts_language: str = Field(alias="ttsLanguage")
+    transcription_language: str = Field(alias="transcriptionLanguage")
 
 
 class EndSessionMessage(BaseModel):

@@ -106,6 +106,7 @@ class TACIntegration:
             "dtmf_detection": True,
             "ignore_backchannel": True,
             "report_input_during_agent_speech": "any",
+            "events": "config-updated",
             "languages": [
                 {
                     "code": code,

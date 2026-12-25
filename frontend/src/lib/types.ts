@@ -33,8 +33,10 @@ export interface LatencyMetrics {
 }
 
 export interface ToolEvent {
+  execution_id?: string;
   tool_name: string;
   ok: boolean;
+  mutated?: boolean;
   policy_code: string;
   duration_ms: number;
   filler_emitted: boolean;
@@ -118,8 +120,11 @@ export interface CallIntelligence {
   caller_sentiment: "URGENT" | "CONCERNED" | "CALM";
   resolution_outcome:
     | "WARM_HANDOFF_QUEUED"
+    | "HANDOFF_INCOMPLETE"
     | "CONTAINED_AUTOMATED"
     | "IN_PROGRESS"
+    | "DISCONNECTED_RECOVERABLE"
+    | "DISCONNECTED_UNRESOLVED"
     | "CLOSED_UNRESOLVED";
   key_metrics: {
     turn_count: number;
@@ -142,6 +147,8 @@ export interface TwimlPreview {
   stt_fallback_provider: string;
   tts_provider: string;
   tts_voice: string;
+  tts_fallback_provider?: string;
+  tts_fallback_voice?: string;
   languages: string[];
 }
 

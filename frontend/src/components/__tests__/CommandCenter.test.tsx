@@ -497,6 +497,12 @@ describe("Aegis Voice Command Center components", () => {
                 passed: true,
                 detail: "Delivered before sensitive actions",
               },
+              {
+                id: "latency_within_sla",
+                label: "P95 TTFT within 500 ms budget",
+                passed: false,
+                detail: "P95 620.0 ms",
+              },
             ],
             risk_signals: [
               {
@@ -531,11 +537,21 @@ describe("Aegis Voice Command Center components", () => {
     expect(intelligenceTab).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", intelligenceTab.id);
     expect(screen.getByText("Compliance 100/100")).toBeInTheDocument();
+    expect(screen.getByText("Passed")).toBeInTheDocument();
+    expect(screen.getByText("Failed")).toBeInTheDocument();
     expect(screen.getByText("PROMPT_INJECTION_BLOCKED")).toBeInTheDocument();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /copy briefing/i }));
     });
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("Compliance: 100/100"));
+
+    writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^copied$/i }));
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Could not copy intelligence briefing/i,
+    );
 
     fireEvent.keyDown(intelligenceTab, { key: "ArrowRight" });
     expect(auditTab).toHaveAttribute("aria-selected", "true");
@@ -785,7 +801,12 @@ describe("Aegis Voice Command Center components", () => {
     }
   });
 
-  it("renders OpsSlaBar KPIs and fetches TwiML preview on expand", async () => {
+  it("renders OpsSlaBar KPIs, fetches TwiML preview on expand, and surfaces copy errors", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -848,6 +869,11 @@ describe("Aegis Voice Command Center components", () => {
       expect(toggle).toHaveAttribute("aria-expanded", "true");
       expect(await screen.findByText(/<ConversationRelay/)).toBeInTheDocument();
       expect(screen.getByText(/en-US, es-US, fr-FR/)).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /copy twiml/i }));
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent(/Could not copy TwiML/i);
+      expect(screen.getByText(/<ConversationRelay/)).toBeInTheDocument();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -894,6 +920,223 @@ describe("Aegis Voice Command Center components", () => {
       fireEvent.click(screen.getByRole("button", { name: /stop demo/i }));
       expect(screen.getByRole("button", { name: /run live judge demo/i })).toBeInTheDocument();
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies pre-selected language on connect, resets voice on restart, flushes end speech, and supports playback barge-in", async () => {
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const sockets: Array<{
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = vi.fn((raw: string) => {
+        sentFrames.push(JSON.parse(raw) as Record<string, unknown>);
+      });
+      close = vi.fn();
+      constructor() {
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+
+    const spokenUtterances: Array<{
+      text: string;
+      onstart: (() => void) | null;
+      onboundary: ((ev: { charIndex: number }) => void) | null;
+      onend: (() => void) | null;
+      onerror: (() => void) | null;
+    }> = [];
+    const synthCancel = vi.fn();
+    const synthSpeak = vi.fn((utt: (typeof spokenUtterances)[number]) => {
+      spokenUtterances.push(utt);
+    });
+    class MockUtterance {
+      text: string;
+      lang = "en-US";
+      rate = 1;
+      onstart: (() => void) | null = null;
+      onboundary: ((ev: { charIndex: number }) => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+
+    const recognitions: Array<{
+      stop: ReturnType<typeof vi.fn>;
+      onresult: ((ev: unknown) => void) | null;
+    }> = [];
+    class MockSpeechRecognition {
+      lang = "en-US";
+      continuous = true;
+      interimResults = true;
+      onresult: ((ev: unknown) => void) | null = null;
+      onspeechstart: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onend: (() => void) | null = null;
+      start = vi.fn();
+      stop = vi.fn();
+      constructor() {
+        recognitions.push(this);
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal("SpeechSynthesisUtterance", MockUtterance);
+    Object.defineProperty(window, "speechSynthesis", {
+      value: { speak: synthSpeak, cancel: synthCancel },
+      configurable: true,
+    });
+    Object.defineProperty(window, "SpeechRecognition", {
+      value: MockSpeechRecognition,
+      configurable: true,
+    });
+
+    try {
+      render(<CallSimulator onCallStarted={vi.fn()} />);
+      fireEvent.change(screen.getByLabelText("Voice language"), { target: { value: "es-US" } });
+      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+
+      await vi.waitFor(() =>
+        expect(
+          sentFrames.some((f) => f.type === "config-updated" && f.language === "es-US"),
+        ).toBe(true),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /speak responses/i }));
+      fireEvent.click(screen.getByRole("button", { name: /voice mic/i }));
+      const firstRec = recognitions[0];
+      expect(firstRec).toBeDefined();
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "First sentence. Second sentence here",
+            last: true,
+          }),
+        });
+      });
+      expect(spokenUtterances.length).toBe(2);
+
+      await act(async () => {
+        spokenUtterances[0].onstart?.();
+        spokenUtterances[0].onend?.();
+        spokenUtterances[1].onstart?.();
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /interrupt \/ barge-in/i }));
+      });
+      expect(
+        sentFrames.some(
+          (f) => f.type === "interrupt" && f.utteranceUntilInterrupt === "First sentence.",
+        ),
+      ).toBe(true);
+
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "Unplayed final clause. ",
+            last: false,
+          }),
+        });
+      });
+      const beforeEmptyInterrupt = sentFrames.filter((f) => f.type === "interrupt").length;
+      const latestUtt = spokenUtterances[spokenUtterances.length - 1];
+      await act(async () => {
+        latestUtt.onstart?.();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /interrupt \/ barge-in/i }));
+      });
+      const interruptFrames = sentFrames.filter((f) => f.type === "interrupt");
+      expect(interruptFrames.length).toBe(beforeEmptyInterrupt + 1);
+      expect(interruptFrames[interruptFrames.length - 1].utteranceUntilInterrupt).toBe("");
+
+      const speakCountBeforeEnd = spokenUtterances.length;
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "Transferring you now.",
+            last: false,
+          }),
+        });
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: "end",
+            handoffData: "{}",
+          }),
+        });
+      });
+      expect(spokenUtterances.length).toBe(speakCountBeforeEnd + 1);
+      expect(spokenUtterances[spokenUtterances.length - 1].text).toBe("Transferring you now.");
+
+      const cancelsBeforeRestart = synthCancel.mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: /restart call/i }));
+      expect(firstRec?.stop).toHaveBeenCalled();
+      expect(synthCancel.mock.calls.length).toBeGreaterThan(cancelsBeforeRestart);
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        sockets[1].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "Old turn sentence. ",
+            last: false,
+          }),
+        });
+      });
+      const oldUtt = spokenUtterances[spokenUtterances.length - 1];
+      await act(async () => {
+        oldUtt.onstart?.();
+        fireEvent.change(screen.getByLabelText("Caller utterance"), {
+          target: { value: "New turn prompt" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+      });
+      await act(async () => {
+        oldUtt.onend?.();
+      });
+      await act(async () => {
+        sockets[1].onmessage?.({
+          data: JSON.stringify({
+            type: "text",
+            token: "New turn reply. ",
+            last: false,
+          }),
+        });
+      });
+      const newUtt = spokenUtterances[spokenUtterances.length - 1];
+      await act(async () => {
+        newUtt.onstart?.();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /interrupt \/ barge-in/i }));
+      });
+      const finalInterrupt = sentFrames
+        .filter((f) => f.type === "interrupt")
+        .slice(-1)[0];
+      expect(finalInterrupt.utteranceUntilInterrupt).toBe("");
+    } finally {
+      delete (window as unknown as Record<string, unknown>).SpeechRecognition;
       vi.unstubAllGlobals();
     }
   });

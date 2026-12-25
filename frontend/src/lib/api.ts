@@ -217,6 +217,7 @@ export interface SimulatorMessage {
 export interface StartCallConfig {
   fromNumber: string;
   customParameters?: Record<string, unknown>;
+  initialLanguage?: string;
 }
 
 export function useRelaySimulator(
@@ -307,6 +308,22 @@ export function useRelaySimulator(
         };
         ws.send(JSON.stringify(setupPayload));
         pushFrame("outbound", "setup", setupPayload);
+        if (config.initialLanguage && config.initialLanguage !== "en-US") {
+          const langPayload: Record<string, unknown> = {
+            type: "config-updated",
+            language: config.initialLanguage,
+          };
+          ws.send(JSON.stringify(langPayload));
+          pushFrame("outbound", "config-updated", langPayload);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `cfg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+              role: "system",
+              text: `Relay config-updated sent (language → ${config.initialLanguage}).`,
+            },
+          ]);
+        }
         onCallStarted?.(sid);
       };
 
@@ -373,7 +390,9 @@ export function useRelaySimulator(
             updateCanInterrupt(false);
           }
         } else if (type === "language") {
-          const langCode = String(payload.language ?? "");
+          const langCode = String(
+            payload.ttsLanguage ?? payload.transcriptionLanguage ?? payload.language ?? "",
+          );
           setMessages((prev) => [
             ...prev,
             {
@@ -383,9 +402,14 @@ export function useRelaySimulator(
             },
           ]);
         } else if (type === "end") {
+          const remainder = spokenBufferRef.current.trim();
+          if (remainder) {
+            onAssistantClauseRef.current?.(remainder);
+          }
           const rawHandoff = String(payload.handoffData ?? "{}");
           setHandoffData(rawHandoff);
           spokenBufferRef.current = "";
+          assistantTextRef.current = "";
           updateStreaming(false);
           updateCanInterrupt(false);
           setMessages((prev) => [
@@ -419,6 +443,7 @@ export function useRelaySimulator(
     (text: string, lang = "en-US") => {
       const trimmed = text.trim();
       if (!trimmed || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
+      const wasStreaming = streamingRef.current;
       assistantTextRef.current = "";
       spokenBufferRef.current = "";
       updateCanInterrupt(false);
@@ -426,10 +451,19 @@ export function useRelaySimulator(
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "prompt", payload);
       updateStreaming(true);
-      setMessages((prev) => [
-        ...prev,
-        { id: `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`, role: "user", text: trimmed },
-      ]);
+      setMessages((prev) => {
+        const next = [...prev];
+        const tail = next[next.length - 1];
+        if (wasStreaming && tail && tail.role === "assistant" && tail.streaming) {
+          next[next.length - 1] = { ...tail, streaming: false, interrupted: true };
+        }
+        next.push({
+          id: `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+          role: "user",
+          text: trimmed,
+        });
+        return next;
+      });
     },
     [pushFrame, updateCanInterrupt, updateStreaming],
   );
@@ -485,18 +519,18 @@ export function useRelaySimulator(
   );
 
   const sendInterrupt = useCallback(
-    (utteranceOverride?: string) => {
+    (utteranceOverride?: string, options?: { allowPlaybackInterrupt?: boolean }) => {
       if (
-        !canInterruptRef.current ||
+        (!canInterruptRef.current && !options?.allowPlaybackInterrupt) ||
         !socketRef.current ||
         socketRef.current.readyState !== WebSocket.OPEN
       ) {
         return;
       }
       const heard =
-        utteranceOverride?.trim() ||
-        assistantTextRef.current.trim().split(/\s+/).slice(0, 6).join(" ") ||
-        "";
+        utteranceOverride !== undefined
+          ? utteranceOverride.trim()
+          : assistantTextRef.current.trim().split(/\s+/).slice(0, 6).join(" ") || "";
       const payload = {
         type: "interrupt",
         utteranceUntilInterrupt: heard,
@@ -513,7 +547,12 @@ export function useRelaySimulator(
         if (tail && tail.role === "assistant") {
           return [
             ...prev.slice(0, -1),
-            { ...tail, text: heard || tail.text, streaming: false, interrupted: true },
+            {
+              ...tail,
+              text: utteranceOverride !== undefined ? heard : heard || tail.text,
+              streaming: false,
+              interrupted: true,
+            },
           ];
         }
         return prev;

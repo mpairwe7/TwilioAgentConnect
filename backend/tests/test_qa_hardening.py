@@ -31,6 +31,7 @@ def test_twiml_contains_native_language_and_failover_element() -> None:
         root = ET.fromstring(resp.text)
         relay = root.find(".//ConversationRelay")
         assert relay is not None
+        assert relay.attrib.get("events") == "config-updated"
         langs = relay.findall("Language")
         assert [lang.attrib["code"] for lang in langs] == ["en-US", "es-US", "fr-FR"]
         failovers = relay.findall("Failover")
@@ -1149,7 +1150,11 @@ def test_call_intelligence_status_kpis_twiml_preview_and_language_switch() -> No
             receive_turn_frames(ws)
             ws.send_json({"type": "config-updated", "language": "es-US"})
             lang_msg = ws.receive_json()
-            assert lang_msg == {"type": "language", "language": "es-US"}
+            assert lang_msg == {
+                "type": "language",
+                "ttsLanguage": "es-US",
+                "transcriptionLanguage": "es-US",
+            }
             ws.send_json(
                 {
                     "type": "config-updated",
@@ -1191,6 +1196,7 @@ def test_call_intelligence_status_kpis_twiml_preview_and_language_switch() -> No
         root = ET.fromstring(preview["twiml"])
         relay = root.find(".//ConversationRelay")
         assert relay is not None
+        assert relay.attrib.get("events") == "config-updated"
         langs = relay.findall("Language")
         assert [lang.attrib.get("code") for lang in langs] == ["en-US", "es-US", "fr-FR"]
         failovers = relay.findall("Failover")
@@ -1216,3 +1222,377 @@ def test_call_intelligence_status_kpis_twiml_preview_and_language_switch() -> No
             ).status_code
             == 200
         )
+
+
+async def test_nested_config_updated_reconnect_language_and_info_redaction() -> None:
+    from voice_agent.handoff.manager import HandoffManager
+    from voice_agent.llm.provider import DeterministicMockLLMProvider
+    from voice_agent.memory.conversation_memory import LocalCanonicalMemoryClient
+    from voice_agent.ops.bus import OpsEventBus
+    from voice_agent.protocol import InfoEvent, SetupEvent
+    from voice_agent.runtime.orchestrator import TurnOrchestrator
+    from voice_agent.services.twilio_trust import CallerTrustService
+    from voice_agent.stores.hot_state import InMemoryHotStateStore
+    from voice_agent.tools.fraud_pack import build_fraud_domain_pack
+    from voice_agent.tools.runner import TimeoutToolRunner
+
+    cfg = Settings(database_url="sqlite:///:memory:", llm_provider="mock")
+    durable = SQLiteDurableStore(":memory:")
+    await durable.init_schema(seed_demo=True)
+    hot = InMemoryHotStateStore()
+    mem = LocalCanonicalMemoryClient(durable)
+    bus = OpsEventBus()
+    handoff = HandoffManager(durable, bus)
+    sent: list[dict[str, Any]] = []
+
+    async def _capture(msg: Any) -> None:
+        sent.append(msg.model_dump(by_alias=True))
+
+    def _new_orch() -> TurnOrchestrator:
+        return TurnOrchestrator(
+            settings=cfg,
+            hot_state=hot,
+            durable=durable,
+            memory=mem,
+            trust=CallerTrustService(cfg),
+            llm=DeterministicMockLLMProvider(),
+            tool_runner=TimeoutToolRunner(),
+            tools=build_fraud_domain_pack(durable, mem),
+            handoff_manager=handoff,
+            ops_bus=bus,
+            send_fn=_capture,
+        )
+
+    orch = _new_orch()
+    await orch.handle_setup(
+        SetupEvent(
+            type="setup",
+            sessionId="SES_LANG_1",
+            callSid="CA_LANG_NESTED",
+            **{"from": "+15550100100", "to": "+18005550199"},
+        )
+    )
+    sent.clear()
+    await orch.handle_info(
+        InfoEvent(
+            type="info",
+            name="configUpdated",
+            value={
+                "session": {"ttsLanguage": "es-US", "transcriptionLanguage": "es-US"},
+                "language": {
+                    "code": "es-US",
+                    "transcriptionProvider": "google",
+                    "ttsProvider": "elevenlabs",
+                    "voice": "es-US-Neural2-A",
+                },
+            },
+        )
+    )
+    assert orch._active_language == "es-US"
+    assert not any(m.get("type") == "language" for m in sent)
+    await orch.handle_info(InfoEvent(type="info", name="clientPayload", value={"cvv": "739"}))
+    detail = await durable.get_call_detail("CA_LANG_NESTED")
+    assert detail is not None
+    event_types = {e["event_type"] for e in detail["audit_events"]}
+    assert "PROVIDER_FAILOVER" in event_types
+    assert "LANGUAGE_SWITCHED" in event_types
+    info_frames = [f for f in detail["wire_frames"] if f["payload"].get("name") == "clientPayload"]
+    assert info_frames and info_frames[0]["payload"]["value"]["cvv"] == "[REDACTED_CVV]"
+
+    await orch.close(terminal=False)
+    sent.clear()
+
+    reconnected = _new_orch()
+    await reconnected.handle_setup(
+        SetupEvent(
+            type="setup",
+            sessionId="SES_LANG_2",
+            callSid="CA_LANG_NESTED",
+            **{"from": "+15550100100", "to": "+18005550199"},
+        )
+    )
+    assert reconnected._active_language == "es-US"
+    assert any(
+        m
+        == {
+            "type": "language",
+            "ttsLanguage": "es-US",
+            "transcriptionLanguage": "es-US",
+        }
+        for m in sent
+    )
+    await durable.close()
+
+
+def test_analyzer_hardening_structured_pii_full_scan_mutations_and_lifecycle() -> None:
+    from voice_agent.intelligence import analyze_call
+
+    base_detail: dict[str, Any] = {
+        "call_sid": "CA_ANL",
+        "caller_masked": "***-***-0100",
+        "customer_name": "Maya Lin",
+        "status": "LIVE",
+        "guardrail": {
+            "disclosure_spoken": True,
+            "identity_verified": True,
+            "pii_redaction_count": 0,
+            "risk_score": 15,
+        },
+        "turns": [],
+        "audit_events": [],
+        "wire_frames": [],
+        "memory_entries": [],
+    }
+
+    structured = analyze_call(
+        {
+            **base_detail,
+            "wire_frames": [
+                {"direction": "inbound", "frame_type": "info", "payload": {"cvv": "739"}}
+            ],
+        }
+    )
+    pci_check = {c["id"]: c for c in structured["compliance_checks"]}["pci_boundary_clean"]
+    assert pci_check["passed"] is False
+    assert "CVV" in pci_check["detail"]
+
+    filler_frames = [
+        {"direction": "outbound", "frame_type": "text", "payload": {"token": "ok"}}
+        for _ in range(125)
+    ]
+    all_frames = [
+        {"direction": "inbound", "frame_type": "info", "payload": {"value": "CVV 739"}},
+        *filler_frames,
+    ]
+    bounded_only = analyze_call({**base_detail, "wire_frames": filler_frames[-120:]})
+    assert {c["id"]: c for c in bounded_only["compliance_checks"]}["pci_boundary_clean"][
+        "passed"
+    ] is False
+    full_scan = analyze_call(
+        {**base_detail, "wire_frames": filler_frames[-120:]},
+        all_wire_frames=all_frames,
+    )
+    full_pci = {c["id"]: c for c in full_scan["compliance_checks"]}["pci_boundary_clean"]
+    assert full_pci["passed"] is False
+    assert "CVV" in full_pci["detail"]
+
+    interrupted_freeze = analyze_call(
+        {
+            **base_detail,
+            "turns": [
+                {
+                    "turn_id": 2,
+                    "role": "assistant",
+                    "content": "Done.",
+                    "tool_events": [
+                        {
+                            "execution_id": "exec_dup",
+                            "tool_name": "open_fraud_dispute",
+                            "ok": True,
+                            "mutated": True,
+                        },
+                        {
+                            "execution_id": "exec_noop",
+                            "tool_name": "freeze_card",
+                            "ok": True,
+                            "mutated": False,
+                        },
+                    ],
+                }
+            ],
+            "audit_events": [
+                {
+                    "event_type": "AUTHORIZED",
+                    "metadata": {
+                        "execution_id": "exec_dup",
+                        "tool_name": "open_fraud_dispute",
+                        "ok": True,
+                        "mutated": True,
+                    },
+                },
+                {
+                    "event_type": "AUTHORIZED",
+                    "metadata": {
+                        "execution_id": "exec_intr",
+                        "tool_name": "freeze_card",
+                        "ok": True,
+                        "mutated": True,
+                    },
+                },
+            ],
+        },
+        is_active=False,
+    )
+    assert interrupted_freeze["summary"].count("open fraud dispute") == 1
+    assert "freeze card" in interrupted_freeze["summary"]
+    assert interrupted_freeze["resolution_outcome"] == "CONTAINED_AUTOMATED"
+    assert {c["id"]: c for c in interrupted_freeze["compliance_checks"]}["graceful_resolution"][
+        "passed"
+    ] is True
+
+    only_noop = analyze_call(
+        {
+            **base_detail,
+            "audit_events": [
+                {
+                    "event_type": "AUTHORIZED",
+                    "metadata": {
+                        "execution_id": "exec_noop",
+                        "tool_name": "freeze_card",
+                        "ok": True,
+                        "mutated": False,
+                    },
+                }
+            ],
+        },
+        is_active=False,
+    )
+    assert "No mutating card actions executed." in only_noop["summary"]
+    assert only_noop["resolution_outcome"] == "DISCONNECTED_UNRESOLVED"
+    assert {c["id"]: c for c in only_noop["compliance_checks"]}["graceful_resolution"][
+        "passed"
+    ] is False
+
+    recoverable = analyze_call(base_detail, is_active=False, has_recovery_session=True)
+    assert recoverable["resolution_outcome"] == "DISCONNECTED_RECOVERABLE"
+    assert {c["id"]: c for c in recoverable["compliance_checks"]}["graceful_resolution"][
+        "passed"
+    ] is False
+
+    active = analyze_call(base_detail, is_active=True)
+    assert active["resolution_outcome"] == "IN_PROGRESS"
+    assert {c["id"]: c for c in active["compliance_checks"]}["graceful_resolution"][
+        "passed"
+    ] is True
+
+    incomplete_handoff = analyze_call({**base_detail, "status": "HANDOFF"})
+    assert incomplete_handoff["resolution_outcome"] == "HANDOFF_INCOMPLETE"
+    assert {c["id"]: c for c in incomplete_handoff["compliance_checks"]}["graceful_resolution"][
+        "passed"
+    ] is False
+
+    verified_handoff = analyze_call(
+        {**base_detail, "status": "HANDOFF"},
+        has_handoff_record=True,
+    )
+    assert verified_handoff["resolution_outcome"] == "WARM_HANDOFF_QUEUED"
+    assert {c["id"]: c for c in verified_handoff["compliance_checks"]}["graceful_resolution"][
+        "passed"
+    ] is True
+
+    escalated_drop = analyze_call(
+        {
+            **base_detail,
+            "audit_events": [
+                {
+                    "event_type": "AUTHORIZED",
+                    "metadata": {
+                        "execution_id": "exec_frz",
+                        "tool_name": "freeze_card",
+                        "ok": True,
+                        "mutated": True,
+                    },
+                },
+                {"event_type": "ESCALATION_REQUIRED", "metadata": {}},
+            ],
+        },
+        is_active=False,
+    )
+    assert escalated_drop["resolution_outcome"] == "DISCONNECTED_UNRESOLVED"
+    assert {c["id"]: c for c in escalated_drop["compliance_checks"]}["graceful_resolution"][
+        "passed"
+    ] is False
+
+
+async def test_startup_config_no_false_failover_info_guards_and_send_failure_handoff() -> None:
+    import pytest
+
+    from voice_agent.handoff.manager import HandoffManager
+    from voice_agent.llm.provider import DeterministicMockLLMProvider
+    from voice_agent.memory.conversation_memory import LocalCanonicalMemoryClient
+    from voice_agent.ops.bus import OpsEventBus
+    from voice_agent.protocol import ConfigUpdatedEvent, InfoEvent, SetupEvent
+    from voice_agent.runtime.orchestrator import TurnOrchestrator, _extract_config_updated_event
+    from voice_agent.services.twilio_trust import CallerTrustService
+    from voice_agent.stores.hot_state import InMemoryHotStateStore
+    from voice_agent.tools.fraud_pack import build_fraud_domain_pack
+    from voice_agent.tools.runner import TimeoutToolRunner
+
+    mismatched = _extract_config_updated_event(
+        {
+            "session": {"ttsLanguage": "fr-FR"},
+            "language": [{"code": "en-US", "transcriptionProvider": "deepgram"}],
+        }
+    )
+    assert mismatched.language == "fr-FR"
+    assert mismatched.transcription_provider is None
+
+    cfg = Settings(database_url="sqlite:///:memory:", llm_provider="mock")
+    durable = SQLiteDurableStore(":memory:")
+    await durable.init_schema(seed_demo=True)
+    hot = InMemoryHotStateStore()
+    mem = LocalCanonicalMemoryClient(durable)
+    bus = OpsEventBus()
+    handoff = HandoffManager(durable, bus)
+    fail_end = False
+
+    async def _send(msg: Any) -> None:
+        if fail_end and getattr(msg, "type", None) == "end":
+            raise RuntimeError("socket died")
+
+    orch = TurnOrchestrator(
+        settings=cfg,
+        hot_state=hot,
+        durable=durable,
+        memory=mem,
+        trust=CallerTrustService(cfg),
+        llm=DeterministicMockLLMProvider(),
+        tool_runner=TimeoutToolRunner(),
+        tools=build_fraud_domain_pack(durable, mem),
+        handoff_manager=handoff,
+        ops_bus=bus,
+        send_fn=_send,
+    )
+    await orch.handle_info(InfoEvent(type="info", name="premature", value={"cvv": "739"}))
+    assert await durable.list_calls() == []
+
+    await orch.handle_setup(
+        SetupEvent(
+            type="setup",
+            sessionId="SES_AUDIT",
+            callSid="CA_AUDIT",
+            **{"from": "+15550100100", "to": "+18005550199"},
+        )
+    )
+    await orch.handle_info(
+        InfoEvent(
+            type="info",
+            name="configUpdated",
+            value={
+                "session": {
+                    "transcriptionProvider": cfg.stt_provider,
+                    "ttsProvider": cfg.tts_provider,
+                }
+            },
+        )
+    )
+    await orch.handle_config_updated(
+        ConfigUpdatedEvent(type="config-updated", language="cvv 739", voice="4111111111111111")
+    )
+    detail = await durable.get_call_detail("CA_AUDIT")
+    assert detail is not None
+    event_types = {e["event_type"] for e in detail["audit_events"]}
+    assert "PROVIDER_FAILOVER" not in event_types
+    assert "PII_REDACTED" in event_types
+    serialized_detail = str(detail)
+    assert "739" not in serialized_detail
+    assert "4111111111111111" not in serialized_detail
+
+    fail_end = True
+    with pytest.raises(RuntimeError, match="socket died"):
+        await orch.trigger_warm_handoff("runtime_error")
+    await orch.close(terminal=True)
+    closed = await durable.get_call_detail("CA_AUDIT")
+    assert closed is not None
+    assert closed["status"] == "CLOSED"
+    await durable.close()

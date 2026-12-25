@@ -73,8 +73,8 @@ export function useBrowserVoice({
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const speechGenRef = useRef(0);
-  const spokenPrefixRef = useRef("");
-  const currentTextRef = useRef("");
+  const completedClausesRef = useRef<string[]>([]);
+  const currentClauseConfirmedRef = useRef("");
   const pendingUtterancesRef = useRef(0);
   const speakingRef = useRef(false);
   const speakEnabledRef = useRef(speakEnabled);
@@ -93,14 +93,29 @@ export function useBrowserVoice({
     );
   }, []);
 
-  const cancelSpeech = useCallback((): string => {
+  const resetTurnSpeech = useCallback(() => {
     speechGenRef.current += 1;
-    const heard = (spokenPrefixRef.current || currentTextRef.current).trim();
     pendingUtterancesRef.current = 0;
     speakingRef.current = false;
     setSpeaking(false);
-    spokenPrefixRef.current = "";
-    currentTextRef.current = "";
+    completedClausesRef.current = [];
+    currentClauseConfirmedRef.current = "";
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
+
+  const cancelSpeech = useCallback((): string => {
+    speechGenRef.current += 1;
+    const heard = [...completedClausesRef.current, currentClauseConfirmedRef.current.trim()]
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+    pendingUtterancesRef.current = 0;
+    speakingRef.current = false;
+    setSpeaking(false);
+    completedClausesRef.current = [];
+    currentClauseConfirmedRef.current = "";
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
@@ -125,31 +140,36 @@ export function useBrowserVoice({
       utterance.rate = 1.02;
       utterance.onstart = () => {
         if (gen !== speechGenRef.current) return;
-        currentTextRef.current = cleaned;
-        spokenPrefixRef.current = "";
+        currentClauseConfirmedRef.current = "";
         speakingRef.current = true;
         setSpeaking(true);
       };
       utterance.onboundary = (event) => {
         if (gen !== speechGenRef.current) return;
         if (typeof event.charIndex === "number" && event.charIndex > 0) {
-          spokenPrefixRef.current = cleaned.slice(0, event.charIndex);
+          currentClauseConfirmedRef.current = cleaned.slice(0, event.charIndex);
         }
       };
-      const finish = () => {
+      const finish = (completed: boolean) => {
         if (gen !== speechGenRef.current) return;
+        if (completed) {
+          completedClausesRef.current = [...completedClausesRef.current, cleaned];
+        }
+        currentClauseConfirmedRef.current = "";
         pendingUtterancesRef.current = Math.max(0, pendingUtterancesRef.current - 1);
         if (pendingUtterancesRef.current === 0) {
           speakingRef.current = false;
           setSpeaking(false);
-          spokenPrefixRef.current = "";
-          currentTextRef.current = "";
         }
       };
-      utterance.onend = finish;
-      utterance.onerror = finish;
+      utterance.onend = () => finish(true);
+      utterance.onerror = () => finish(false);
       pendingUtterancesRef.current += 1;
-      window.speechSynthesis.speak(utterance);
+      try {
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        finish(false);
+      }
     },
     [lang],
   );
@@ -251,6 +271,7 @@ export function useBrowserVoice({
     voiceError,
     speakClause,
     cancelSpeech,
+    resetTurnSpeech,
     startListening,
     stopListening,
   };

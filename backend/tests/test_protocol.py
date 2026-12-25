@@ -8,6 +8,7 @@ from voice_agent.protocol import (
     EndSessionMessage,
     ErrorEvent,
     InterruptEvent,
+    LanguageMessage,
     PromptEvent,
     SetupEvent,
     TextTokenMessage,
@@ -74,3 +75,11 @@ def test_outbound_aliases() -> None:
     }
     end_msg = EndSessionMessage(handoffData='{"handoff_id":"HO-1"}').model_dump(by_alias=True)
     assert end_msg == {"type": "end", "handoffData": '{"handoff_id":"HO-1"}'}
+    lang_msg = LanguageMessage(ttsLanguage="es-US", transcriptionLanguage="es-US").model_dump(
+        by_alias=True
+    )
+    assert lang_msg == {
+        "type": "language",
+        "ttsLanguage": "es-US",
+        "transcriptionLanguage": "es-US",
+    }

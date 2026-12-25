@@ -49,12 +49,13 @@ trap cleanup INT TERM EXIT
 BACKEND_PID=$!
 
 READY=0
-for _ in $(seq 1 40); do
+DEADLINE=$((SECONDS + 20))
+while (( SECONDS < DEADLINE )); do
   if ! kill -0 "${BACKEND_PID}" 2>/dev/null; then
     echo "Backend process exited before becoming ready (port 8000 may already be in use)." >&2
     exit 1
   fi
-  if curl -fsS http://127.0.0.1:8000/health/ready >/dev/null 2>&1; then
+  if curl -fsS --noproxy 127.0.0.1 --max-time 2 http://127.0.0.1:8000/health/ready >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -80,7 +81,7 @@ Aegis Voice Devpost Judge Demo is starting (zero API keys required):
 
 Suggested 60-second walkthrough:
   1. Open Call Simulator -> click "Run Live Judge Demo"
-  2. Optional (Chrome/Edge): toggle "Speak Responses" + "Voice Mic" (headphones recommended)
+  2. Optional (Chrome/Edge): click "Restart Call", enter PIN 4821, then toggle "Speak Responses" + "Voice Mic" (headphones recommended)
   3. Open Live Operations -> click "Inspect TwiML" and Context Inspector -> "Intelligence"
   4. Open Handoff Queue -> claim the $4,200 conference handoff
   5. Open Eval Lab -> click "Run Full Eval Suite"

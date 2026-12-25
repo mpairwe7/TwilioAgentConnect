@@ -108,11 +108,21 @@ async def list_calls(request: Request, status_filter: str | None = None) -> dict
 
 @router.get("/calls/{call_sid}")
 async def get_call_detail(call_sid: str, request: Request) -> dict[str, Any]:
-    detail: dict[str, Any] | None = await request.app.state.durable.get_call_detail(call_sid)
+    state = request.app.state
+    detail: dict[str, Any] | None = await state.durable.get_call_detail(call_sid)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Call not found.")
+    all_wire_frames = await state.durable.list_all_wire_frames(call_sid)
+    has_handoff_record = await state.durable.has_handoff_for_call(call_sid)
+    is_active = call_sid in state.drain.active_call_sids
+    has_recovery_session = (await state.hot_state.get_session(call_sid)) is not None
     detail["intelligence"] = analyze_call(
-        detail, ttft_budget_ms=request.app.state.settings.ttft_budget_ms
+        detail,
+        ttft_budget_ms=state.settings.ttft_budget_ms,
+        all_wire_frames=all_wire_frames,
+        is_active=is_active,
+        has_recovery_session=has_recovery_session,
+        has_handoff_record=has_handoff_record,
     )
     return detail
 

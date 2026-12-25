@@ -1,15 +1,56 @@
-import json
 from typing import Any
 
 from voice_agent.evals.runner import compute_percentile
 from voice_agent.guardrails.fsm import ACCOUNT_TAKEOVER_RISK_THRESHOLD
 from voice_agent.security.redaction import PIIRedactor
+from voice_agent.stores.durable import WIRE_FRAME_DISPLAY_LIMIT
 
 _SENSITIVE_MUTATIONS = {"freeze_card", "open_fraud_dispute"}
 _FAILURE_EVENTS = {"RUNTIME_ERROR", "LLM_TIMEOUT", "RELAY_ERROR", "VERIFY_UNAVAILABLE"}
 
 
-def analyze_call(detail: dict[str, Any], *, ttft_budget_ms: int = 500) -> dict[str, Any]:
+def _collect_sensitive_mutations(
+    turns: list[dict[str, Any]],
+    audit_events: list[dict[str, Any]],
+) -> list[str]:
+    seen_exec_ids: set[str] = set()
+    mutations: list[str] = []
+
+    def _record(entry: dict[str, Any]) -> None:
+        tool_name = str(entry.get("tool_name") or "")
+        if tool_name not in _SENSITIVE_MUTATIONS:
+            return
+        did_mutate = bool(entry["mutated"]) if "mutated" in entry else bool(entry.get("ok"))
+        if not did_mutate:
+            return
+        exec_id = entry.get("execution_id")
+        if exec_id:
+            exec_key = str(exec_id)
+            if exec_key in seen_exec_ids:
+                return
+            seen_exec_ids.add(exec_key)
+        mutations.append(tool_name)
+
+    for turn in turns:
+        for tool_event in turn.get("tool_events") or []:
+            if isinstance(tool_event, dict):
+                _record(tool_event)
+    for event in audit_events:
+        metadata = event.get("metadata")
+        if isinstance(metadata, dict):
+            _record(metadata)
+    return mutations
+
+
+def analyze_call(
+    detail: dict[str, Any],
+    *,
+    ttft_budget_ms: int = 500,
+    all_wire_frames: list[dict[str, Any]] | None = None,
+    is_active: bool = False,
+    has_recovery_session: bool = False,
+    has_handoff_record: bool = False,
+) -> dict[str, Any]:
     turns: list[dict[str, Any]] = list(detail.get("turns") or [])
     audit_events: list[dict[str, Any]] = list(detail.get("audit_events") or [])
     wire_frames: list[dict[str, Any]] = list(detail.get("wire_frames") or [])
@@ -40,27 +81,116 @@ def analyze_call(detail: dict[str, Any], *, ttft_budget_ms: int = 500) -> dict[s
     avg_ttft_ms = round(sum(ttft_samples) / len(ttft_samples), 2) if ttft_samples else None
     p95_ttft_ms = compute_percentile(ttft_samples, 0.95)
 
-    scan_parts: list[str] = [str(t.get("content", "")) for t in turns]
-    scan_parts.extend(str(t.get("utterance_until_interrupt") or "") for t in turns)
-    scan_parts.extend(str(e.get("summary", "")) for e in audit_events)
-    scan_parts.extend(json.dumps(e.get("metadata") or {}) for e in audit_events)
-    scan_parts.extend(json.dumps(f.get("payload") or {}) for f in wire_frames)
-    scan_parts.extend(str(m.get("summary", "")) for m in memory_entries)
-    rescan_result = PIIRedactor.redact(" | ".join(part for part in scan_parts if part))
-    pci_boundary_clean = not rescan_result.categories
+    frames_to_scan = all_wire_frames if all_wire_frames is not None else wire_frames
+    partial_wire_scan = all_wire_frames is None and len(wire_frames) >= WIRE_FRAME_DISPLAY_LIMIT
 
-    executed_sensitive_mutations = [
-        str(te["tool_name"])
-        for t in turns
-        for te in (t.get("tool_events") or [])
-        if te.get("ok") and te.get("tool_name") in _SENSITIVE_MUTATIONS
-    ]
+    detected_categories: set[str] = set()
+    scan_texts: list[str] = [str(t.get("content", "")) for t in turns]
+    scan_texts.extend(str(t.get("utterance_until_interrupt") or "") for t in turns)
+    scan_texts.extend(str(e.get("summary", "")) for e in audit_events)
+    scan_texts.extend(str(m.get("summary", "")) for m in memory_entries)
+    if guardrail.get("handoff_reason"):
+        scan_texts.append(str(guardrail["handoff_reason"]))
+    detected_categories.update(
+        PIIRedactor.redact(" | ".join(part for part in scan_texts if part)).categories
+    )
+    for event in audit_events:
+        detected_categories.update(
+            PIIRedactor.scan_structure_categories(event.get("metadata") or {})
+        )
+    for frame in frames_to_scan:
+        detected_categories.update(
+            PIIRedactor.scan_structure_categories(frame.get("payload") or {})
+        )
+    sorted_categories = tuple(sorted(detected_categories))
+    pci_boundary_clean = not sorted_categories and not partial_wire_scan
+
+    executed_sensitive_mutations = _collect_sensitive_mutations(turns, audit_events)
     authority_enforced = not (
         executed_sensitive_mutations and (not verified or not disclosure_delivered)
     )
 
     latency_within_sla = p95_ttft_ms is None or p95_ttft_ms <= ttft_budget_ms
-    graceful_resolution = status != "CLOSED" or event_types.isdisjoint(_FAILURE_EVENTS)
+    handoff_verified = ("HANDOFF_INITIATED" in event_types) or has_handoff_record
+    no_runtime_failures = event_types.isdisjoint(_FAILURE_EVENTS)
+    escalation_pending = "ESCALATION_REQUIRED" in event_types
+
+    if status == "HANDOFF":
+        if handoff_verified:
+            resolution_outcome = "WARM_HANDOFF_QUEUED"
+            graceful_resolution = True
+            graceful_detail = "Escalated with redacted context"
+            outcome_clause = (
+                f" Warm conference handoff queued ({handoff_reason_code or 'escalation'})."
+            )
+        else:
+            resolution_outcome = "HANDOFF_INCOMPLETE"
+            graceful_resolution = False
+            graceful_detail = "Handoff status recorded without queued handoff confirmation"
+            outcome_clause = " Handoff status recorded without confirmed queue entry."
+    elif status == "CLOSED":
+        resolution_outcome = (
+            "CONTAINED_AUTOMATED"
+            if executed_sensitive_mutations and not escalation_pending
+            else "CLOSED_UNRESOLVED"
+        )
+        graceful_resolution = no_runtime_failures
+        graceful_detail = (
+            "Call closed cleanly" if no_runtime_failures else "Call closed after runtime failure"
+        )
+        outcome_clause = " Status: CLOSED."
+    elif status == "LIVE" and is_active:
+        resolution_outcome = "IN_PROGRESS"
+        graceful_resolution = no_runtime_failures
+        graceful_detail = (
+            "Call currently active"
+            if no_runtime_failures
+            else "Active call experienced runtime failure"
+        )
+        outcome_clause = " Status: LIVE."
+    elif (
+        status == "LIVE"
+        and executed_sensitive_mutations
+        and no_runtime_failures
+        and not escalation_pending
+    ):
+        resolution_outcome = "CONTAINED_AUTOMATED"
+        graceful_resolution = True
+        graceful_detail = "Automated protection completed before disconnect"
+        outcome_clause = " Automated protection completed before disconnect."
+    elif status == "LIVE" and has_recovery_session:
+        resolution_outcome = "DISCONNECTED_RECOVERABLE"
+        graceful_resolution = False
+        graceful_detail = "Disconnected; awaiting reconnect window"
+        outcome_clause = " Disconnected; awaiting reconnect window."
+    elif status == "LIVE":
+        resolution_outcome = "DISCONNECTED_UNRESOLVED"
+        graceful_resolution = False
+        graceful_detail = (
+            "Escalation required before disconnect without queued handoff"
+            if escalation_pending
+            else "Call disconnected without handoff or resolution"
+        )
+        outcome_clause = (
+            " Escalation required before disconnect without queued handoff."
+            if escalation_pending
+            else " Disconnected without handoff or resolution."
+        )
+    else:
+        resolution_outcome = "CLOSED_UNRESOLVED"
+        graceful_resolution = False
+        graceful_detail = "Call status unrecognized"
+        outcome_clause = f" Status: {status}."
+
+    pci_detail = (
+        f"{pii_redactions} sensitive span(s) scrubbed"
+        if pci_boundary_clean
+        else (
+            f"Detected: {', '.join(sorted_categories)}"
+            if sorted_categories
+            else f"Partial wire-frame window ({WIRE_FRAME_DISPLAY_LIMIT}+) — full history scan required"
+        )
+    )
 
     checks = [
         {
@@ -85,11 +215,7 @@ def analyze_call(detail: dict[str, Any], *, ttft_budget_ms: int = 500) -> dict[s
             "id": "pci_boundary_clean",
             "label": "Zero raw PCI/PII persisted",
             "passed": pci_boundary_clean,
-            "detail": (
-                f"{pii_redactions} sensitive span(s) scrubbed"
-                if pci_boundary_clean
-                else f"Detected: {', '.join(rescan_result.categories)}"
-            ),
+            "detail": pci_detail,
         },
         {
             "id": "latency_within_sla",
@@ -103,11 +229,7 @@ def analyze_call(detail: dict[str, Any], *, ttft_budget_ms: int = 500) -> dict[s
             "id": "graceful_resolution",
             "label": "Graceful handoff / zero silent drop",
             "passed": graceful_resolution,
-            "detail": (
-                "Escalated with redacted context"
-                if status == "HANDOFF"
-                else "Call active or closed cleanly"
-            ),
+            "detail": graceful_detail,
         },
     ]
     compliance_score = sum(20 for chk in checks if chk["passed"])
@@ -188,15 +310,6 @@ def analyze_call(detail: dict[str, Any], *, ttft_budget_ms: int = 500) -> dict[s
     else:
         caller_sentiment = "CALM"
 
-    if status == "HANDOFF":
-        resolution_outcome = "WARM_HANDOFF_QUEUED"
-    elif status == "CLOSED" and executed_sensitive_mutations:
-        resolution_outcome = "CONTAINED_AUTOMATED"
-    elif status == "CLOSED":
-        resolution_outcome = "CLOSED_UNRESOLVED"
-    else:
-        resolution_outcome = "IN_PROGRESS"
-
     caller_label = str(detail.get("customer_name") or detail.get("caller_masked") or "Caller")
     verification_text = "verified via strong auth" if verified else "unverified"
     unique_actions = list(dict.fromkeys(m.replace("_", " ") for m in executed_sensitive_mutations))
@@ -204,11 +317,6 @@ def analyze_call(detail: dict[str, Any], *, ttft_budget_ms: int = 500) -> dict[s
         f" Completed {', '.join(unique_actions)}."
         if unique_actions
         else " No mutating card actions executed."
-    )
-    outcome_clause = (
-        f" Warm conference handoff queued ({handoff_reason_code or 'escalation'})."
-        if status == "HANDOFF"
-        else f" Status: {status}."
     )
     summary = PIIRedactor.redact(
         f"{caller_label} ({verification_text}, risk {risk_score}/100) completed {len(turns)} turn(s).{action_clause}{outcome_clause}"

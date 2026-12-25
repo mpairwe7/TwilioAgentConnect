@@ -68,7 +68,7 @@ sequenceDiagram
 
 Wait for `http://127.0.0.1:8000/health/ready`, then open **`http://127.0.0.1:3000`**:
 1. **Call Simulator → Run Live Judge Demo**: Watches a live 7-step, 16-second ConversationRelay session over `/ws/conversation-relay` (prompt-injection lock, masked DTMF PIN `4821`, flagged charges, mid-call STT failover `deepgram -> google`, card freeze, and `$4,200` warm handoff).
-2. **Browser Voice Mode** (optional, Chrome/Edge, headphones recommended): Toggle **Speak Responses** + **Voice Mic** to talk to Aegis aloud and interrupt mid-sentence with hands-free voice barge-in.
+2. **Browser Voice Mode** (optional, Chrome/Edge, headphones recommended): Click **Restart Call**, enter PIN `4821`, then toggle **Speak Responses** + **Voice Mic** to talk to Aegis aloud and interrupt mid-sentence with hands-free voice barge-in.
 3. **Live Operations → Inspect TwiML**: Displays the real `twilio-agent-connect` XML with `en-US`, `es-US`, `fr-FR`, and a `<Failover>` block containing backup `<Language>` entries, alongside live P50/P95 TTFT, SLA %, Policy Blocks, and PII Scrubbed counts.
 4. **Context Inspector → Intelligence**: Reviews the redacted Conversation Intelligence scorecard (`0–100`), compliance checks, risk signals, and one-click **Copy Briefing**.
 5. **Handoff Queue → Claim Handoff** & **Eval Lab → Run Full Eval Suite**: Claims the escalated conference room and executes all 6 golden WebSocket regression tests.

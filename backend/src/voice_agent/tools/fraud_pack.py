@@ -77,9 +77,11 @@ def build_fraud_domain_pack(
         updated = await durable.freeze_card(customer_id)
         if updated is None:
             return {
+                "mutated": False,
                 "spoken_response": "I could not locate an active card on this profile. Let me bring in a specialist.",
                 "requires_handoff": True,
             }
+        already_frozen = bool(updated.get("already_frozen", False))
         last4 = updated["card_last4"]
         observation_logged = await _log_observation(
             caller_phone,
@@ -90,6 +92,8 @@ def build_fraud_domain_pack(
         return {
             "card_last4": last4,
             "card_status": updated["card_status"],
+            "already_frozen": already_frozen,
+            "mutated": not already_frozen,
             "observation_logged": observation_logged,
             "spoken_response": (
                 f"Done. Your card ending in {last4} is now frozen so no new charges can go through. "
@@ -124,6 +128,7 @@ def build_fraud_domain_pack(
         )
         return {
             "dispute": dispute,
+            "mutated": not bool(dispute.get("idempotent_replay", False)),
             "observation_logged": observation_logged,
             "spoken_response": (
                 f"I have opened fraud dispute {dispute['dispute_id']} for ${amount:,.2f} at {merchant}. "
@@ -137,6 +142,7 @@ def build_fraud_domain_pack(
         return {
             "expedited": expedited,
             "queued": False,
+            "mutated": False,
             "requires_handoff": True,
             "spoken_response": (
                 "Automated replacement card fulfillment is unavailable right now. "
@@ -152,6 +158,7 @@ def build_fraud_domain_pack(
             "channel": "sms",
             "pci_segregated": True,
             "sms_sent": False,
+            "mutated": False,
             "requires_handoff": True,
             "spoken_response": (
                 "For your security, I never accept full card numbers or security codes over voice. "

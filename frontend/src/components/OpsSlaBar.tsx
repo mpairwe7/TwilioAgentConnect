@@ -15,6 +15,7 @@ export const OpsSlaBar = memo(function OpsSlaBar({ status }: OpsSlaBarProps) {
   const [preview, setPreview] = useState<TwimlPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [copyAnnouncement, setCopyAnnouncement] = useState("");
   const copySeqRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -51,13 +52,18 @@ export const OpsSlaBar = memo(function OpsSlaBar({ status }: OpsSlaBarProps) {
     if (!preview) return;
     try {
       await navigator.clipboard.writeText(preview.twiml);
+      setCopyError(null);
       setCopied(true);
       copySeqRef.current += 1;
       setCopyAnnouncement(`ConversationRelay TwiML copied (#${copySeqRef.current}).`);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
     } catch {
-      return;
+      setCopied(false);
+      copySeqRef.current += 1;
+      const msg = "Could not copy TwiML. Copy the XML manually from the preview below.";
+      setCopyError(msg);
+      setCopyAnnouncement(`${msg} (#${copySeqRef.current})`);
     }
   };
 
@@ -192,7 +198,21 @@ export const OpsSlaBar = memo(function OpsSlaBar({ status }: OpsSlaBarProps) {
                   <span>{copied ? "Copied" : "Copy TwiML"}</span>
                 </button>
               </div>
+              {copyError && (
+                <div
+                  role="alert"
+                  className="rounded-[6px] border px-2.5 py-1.5 text-[11px]"
+                  style={{
+                    backgroundColor: "var(--danger-tint)",
+                    borderColor: "var(--danger-border)",
+                    color: "var(--danger)",
+                  }}
+                >
+                  {copyError}
+                </div>
+              )}
               <pre
+                tabIndex={0}
                 className="font-mono-tech max-h-56 overflow-auto rounded-[6px] border p-3 text-[11px] leading-relaxed"
                 style={{
                   backgroundColor: "var(--bg-surface)",

@@ -37,6 +37,7 @@ function severityStyle(severity: string): React.CSSProperties {
 export const ContextInspector = memo(function ContextInspector({ call }: ContextInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>("memory");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [copyAnnouncement, setCopyAnnouncement] = useState("");
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copySeqRef = useRef(0);
@@ -54,13 +55,18 @@ export const ContextInspector = memo(function ContextInspector({ call }: Context
   const handleCopy = async (id: string, frameType: string, payload: Record<string, unknown>) => {
     try {
       await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopyError(null);
       setCopiedId(id);
       copySeqRef.current += 1;
       setCopyAnnouncement(`Copied ${frameType} frame JSON (#${copySeqRef.current}).`);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedId(null), 1500);
     } catch {
-      // Clipboard may be unavailable outside HTTPS/localhost.
+      setCopiedId(null);
+      copySeqRef.current += 1;
+      const msg = `Could not copy ${frameType} frame JSON. Clipboard access is unavailable.`;
+      setCopyError(msg);
+      setCopyAnnouncement(`${msg} (#${copySeqRef.current})`);
     }
   };
 
@@ -75,13 +81,18 @@ export const ContextInspector = memo(function ContextInspector({ call }: Context
     ].join("\n");
     try {
       await navigator.clipboard.writeText(text);
+      setCopyError(null);
       setCopiedId("briefing");
       copySeqRef.current += 1;
       setCopyAnnouncement(`Copied intelligence briefing (#${copySeqRef.current}).`);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedId(null), 1500);
     } catch {
-      return;
+      setCopiedId(null);
+      copySeqRef.current += 1;
+      const msg = "Could not copy intelligence briefing. Clipboard access is unavailable.";
+      setCopyError(msg);
+      setCopyAnnouncement(`${msg} (#${copySeqRef.current})`);
     }
   };
 
@@ -170,6 +181,20 @@ export const ContextInspector = memo(function ContextInspector({ call }: Context
       <div aria-live="polite" className="sr-only">
         {copyAnnouncement}
       </div>
+
+      {copyError && (
+        <div
+          role="alert"
+          className="border-b px-3 py-2 text-[11px]"
+          style={{
+            backgroundColor: "var(--danger-tint)",
+            borderColor: "var(--danger-border)",
+            color: "var(--danger)",
+          }}
+        >
+          {copyError}
+        </div>
+      )}
 
       <div
         id={`inspector-panel-${tab}`}
@@ -313,9 +338,21 @@ export const ContextInspector = memo(function ContextInspector({ call }: Context
                             aria-hidden="true"
                           />
                         )}
-                        <div className="min-w-0">
-                          <p className="font-medium leading-tight">{chk.label}</p>
-                          <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <p className="font-medium leading-tight">{chk.label}</p>
+                            <span
+                              className="font-mono-tech rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold"
+                              style={{
+                                backgroundColor: chk.passed ? "var(--ok-tint)" : "var(--danger-tint)",
+                                borderColor: chk.passed ? "var(--ok-border)" : "var(--danger-border)",
+                                color: chk.passed ? "var(--ok)" : "var(--danger)",
+                              }}
+                            >
+                              {chk.passed ? "Passed" : "Failed"}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
                             {chk.detail}
                           </p>
                         </div>

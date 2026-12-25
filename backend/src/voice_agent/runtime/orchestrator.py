@@ -1,12 +1,13 @@
 import asyncio
 import hashlib
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
 from voice_agent.config import Settings
-from voice_agent.guardrails.fsm import CallStage, GuardrailEngine, GuardrailState
+from voice_agent.guardrails.fsm import GuardrailEngine, GuardrailState
 from voice_agent.handoff.manager import HandoffManager, HandoffPacket
 from voice_agent.llm.provider import StreamingLLMProvider
 from voice_agent.memory.conversation_memory import CallerMemoryContext, ConversationMemoryClient
@@ -50,6 +51,48 @@ _SYSTEM_PROMPT = (
     "Respond in one or two short spoken sentences without markdown. Never ask callers to read card "
     "numbers, CVVs, or SSNs aloud; verification happens strictly via keypad PIN."
 )
+
+
+def _extract_config_updated_event(value: dict[str, Any]) -> ConfigUpdatedEvent:
+    raw_session = value.get("session")
+    session: dict[str, Any] = raw_session if isinstance(raw_session, dict) else {}
+    lang_raw = value.get("language")
+    language: str | None = None
+    lang_cfg: dict[str, Any] = {}
+
+    raw_session_lang = session.get("ttsLanguage") or session.get("transcriptionLanguage")
+    if isinstance(raw_session_lang, str) and raw_session_lang:
+        language = raw_session_lang
+
+    if isinstance(lang_raw, str) and lang_raw:
+        language = language or lang_raw
+    elif isinstance(lang_raw, dict):
+        code = lang_raw.get("code")
+        if isinstance(code, str) and code:
+            if language is None:
+                language = code
+                lang_cfg = lang_raw
+            elif code == language:
+                lang_cfg = lang_raw
+        elif language and isinstance(lang_raw.get(language), dict):
+            lang_cfg = lang_raw[language]
+    elif isinstance(lang_raw, list) and language:
+        for entry in lang_raw:
+            if isinstance(entry, dict) and entry.get("code") == language:
+                lang_cfg = entry
+                break
+
+    def _pick(key: str) -> str | None:
+        raw = session.get(key) or lang_cfg.get(key) or value.get(key)
+        return str(raw) if isinstance(raw, str) and raw else None
+
+    return ConfigUpdatedEvent(
+        type="config-updated",
+        transcriptionProvider=_pick("transcriptionProvider"),
+        ttsProvider=_pick("ttsProvider"),
+        voice=_pick("voice"),
+        language=language,
+    )
 
 
 class TurnOrchestrator:
@@ -106,6 +149,8 @@ class TurnOrchestrator:
         self._pending_handoff_id: str | None = None
         self._pending_handoff_packet: HandoffPacket | None = None
         self._active_language = "en-US"
+        self._active_stt_provider = settings.stt_provider
+        self._active_tts_provider = settings.tts_provider
 
     @property
     def is_closed(self) -> bool:
@@ -173,6 +218,7 @@ class TurnOrchestrator:
                         "dtmf_buffer_len": len(self._dtmf_buffer),
                         "guardrail": self.guardrails.state.model_dump(),
                         "executed_actions": list(self._executed_actions),
+                        "active_language": self._active_language,
                     },
                     ttl_seconds=self._settings.session_ttl_seconds,
                 )
@@ -201,6 +247,9 @@ class TurnOrchestrator:
                 GuardrailState.model_validate(existing_session["guardrail"])
             )
             self._executed_actions = [str(a) for a in existing_session.get("executed_actions", [])]
+            saved_lang = str(existing_session.get("active_language") or "en-US")
+            if saved_lang in SUPPORTED_LANGUAGES:
+                self._active_language = saved_lang
             self.customer = await self._durable.get_customer_by_phone(self.caller_phone)
             self.memory_context = await self._memory.load_context(
                 self.caller_phone,
@@ -225,6 +274,7 @@ class TurnOrchestrator:
                     "stage": self.guardrails.state.stage.value,
                     "identity_verified": self.guardrails.state.identity_verified,
                     "restored_turns": len(self._history),
+                    "active_language": self._active_language,
                 },
             )
             self.active_turn_id += 1
@@ -250,6 +300,13 @@ class TurnOrchestrator:
             )
             self._persisted_assistant_turns.add(self.active_turn_id)
             await self._persist_call_state()
+            if self._active_language != "en-US":
+                await self._emit_wire(
+                    LanguageMessage(
+                        ttsLanguage=self._active_language,
+                        transcriptionLanguage=self._active_language,
+                    )
+                )
             await self._emit_token(self.active_turn_id, reconnect_greeting, last=True)
             return
 
@@ -686,10 +743,16 @@ class TurnOrchestrator:
                                         )
                                     tool_ms = round(tool_ms + outcome.duration_ms, 2)
                                     filler_emitted = filler_emitted or outcome.filler_emitted
+                                    execution_id = f"exec_{uuid.uuid4().hex[:12]}"
+                                    mutated = bool(
+                                        outcome.ok and outcome.data.get("mutated", False)
+                                    )
                                     tool_events.append(
                                         {
+                                            "execution_id": execution_id,
                                             "tool_name": outcome.tool_name,
                                             "ok": outcome.ok,
+                                            "mutated": mutated,
                                             "policy_code": outcome.policy_code,
                                             "duration_ms": outcome.duration_ms,
                                             "filler_emitted": outcome.filler_emitted,
@@ -710,9 +773,18 @@ class TurnOrchestrator:
                                         metadata=tool_events[-1],
                                     )
                                     if outcome.ok:
-                                        self._executed_actions.append(
-                                            f"{outcome.tool_name} succeeded"
-                                        )
+                                        if mutated or "mutated" not in outcome.data:
+                                            self._executed_actions.append(
+                                                f"{outcome.tool_name} succeeded"
+                                            )
+                                        elif outcome.data.get("already_frozen"):
+                                            self._executed_actions.append(
+                                                f"{outcome.tool_name} already_applied"
+                                            )
+                                        else:
+                                            self._executed_actions.append(
+                                                f"{outcome.tool_name} no_op"
+                                            )
                                     elif outcome.timed_out:
                                         self._executed_actions.append(
                                             f"{outcome.tool_name} timed out"
@@ -816,28 +888,33 @@ class TurnOrchestrator:
             await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
 
     async def handle_info(self, event: InfoEvent) -> None:
-        await self._durable.append_wire_frame(
-            self.call_sid, "inbound", "info", event.model_dump(by_alias=True)
-        )
-        if event.name == "configUpdated" and isinstance(event.value, dict):
-            val = event.value
+        if self._is_terminal_or_handoff() or not self.call_sid:
+            return
+        safe_payload, redacted_count = PIIRedactor.redact_structure(event.model_dump(by_alias=True))
+        if redacted_count > 0:
+            self.guardrails.record_redactions(redacted_count)
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "PII_REDACTED",
+                "WARN",
+                f"Redacted {redacted_count} sensitive item(s) from info frame.",
+                metadata={"source": "info", "count": redacted_count},
+            )
+        await self._durable.append_wire_frame(self.call_sid, "inbound", "info", safe_payload)
+        safe_value = safe_payload.get("value")
+        if event.name == "configUpdated" and isinstance(safe_value, dict):
             await self.handle_config_updated(
-                ConfigUpdatedEvent(
-                    type="config-updated",
-                    transcriptionProvider=val.get("transcriptionProvider"),
-                    ttsProvider=val.get("ttsProvider"),
-                    voice=val.get("voice"),
-                    language=val.get("language"),
-                ),
+                _extract_config_updated_event(safe_value),
                 emit_language_command=False,
             )
             return
+        safe_name = str(safe_payload.get("name") or "unnamed")
         await self._durable.append_audit_event(
             self.call_sid,
             "RELAY_INFO",
             "INFO",
-            f"ConversationRelay info event: {event.name or 'unnamed'}.",
-            metadata={"name": event.name},
+            f"ConversationRelay info event: {safe_name}.",
+            metadata={"name": safe_name},
         )
 
     async def handle_config_updated(
@@ -848,10 +925,28 @@ class TurnOrchestrator:
     ) -> None:
         if self._is_terminal_or_handoff() or not self.call_sid:
             return
-        payload = event.model_dump(by_alias=True, exclude_none=True)
+        raw_payload = event.model_dump(by_alias=True, exclude_none=True)
+        payload, redacted_count = PIIRedactor.redact_structure(raw_payload)
+        if redacted_count > 0:
+            self.guardrails.record_redactions(redacted_count)
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "PII_REDACTED",
+                "WARN",
+                f"Redacted {redacted_count} sensitive item(s) from config-updated frame.",
+                metadata={"source": "config-updated", "count": redacted_count},
+            )
         await self._durable.append_wire_frame(self.call_sid, "inbound", "config-updated", payload)
-        has_provider_failover = bool(event.transcription_provider or event.tts_provider)
-        if has_provider_failover:
+
+        next_stt = payload.get("transcriptionProvider")
+        next_tts = payload.get("ttsProvider")
+        stt_changed = isinstance(next_stt, str) and next_stt != self._active_stt_provider
+        tts_changed = isinstance(next_tts, str) and next_tts != self._active_tts_provider
+        if stt_changed or tts_changed:
+            if stt_changed and isinstance(next_stt, str):
+                self._active_stt_provider = next_stt
+            if tts_changed and isinstance(next_tts, str):
+                self._active_tts_provider = next_tts
             await self._durable.append_audit_event(
                 self.call_sid,
                 "PROVIDER_FAILOVER",
@@ -863,40 +958,58 @@ class TurnOrchestrator:
                 "provider_failover",
                 {"call_sid": self.call_sid, **payload},
             )
-        if event.language:
-            if event.language not in SUPPORTED_LANGUAGES:
+
+        safe_lang = payload.get("language")
+        if isinstance(safe_lang, str) and safe_lang:
+            if safe_lang not in SUPPORTED_LANGUAGES:
                 await self._durable.append_audit_event(
                     self.call_sid,
                     "UNSUPPORTED_LANGUAGE_IGNORED",
                     "WARN",
-                    f"Ignored unsupported language code: {event.language[:24]}.",
+                    f"Ignored unsupported language code: {safe_lang[:24]}.",
                 )
                 return
-            if event.language != self._active_language:
-                self._active_language = event.language
+            if safe_lang != self._active_language:
+                self._active_language = safe_lang
+                await self._persist_call_state()
                 await self._durable.append_audit_event(
                     self.call_sid,
                     "LANGUAGE_SWITCHED",
                     "INFO",
-                    f"ConversationRelay switched active language to {event.language}.",
-                    metadata={"language": event.language},
+                    f"ConversationRelay switched active language to {safe_lang}.",
+                    metadata={"language": safe_lang},
                 )
                 await self._ops.publish(
                     "language_switched",
-                    {"call_sid": self.call_sid, "language": event.language},
+                    {"call_sid": self.call_sid, "language": safe_lang},
                 )
                 if emit_language_command:
-                    await self._emit_wire(LanguageMessage(language=event.language))
+                    await self._emit_wire(
+                        LanguageMessage(
+                            ttsLanguage=safe_lang,
+                            transcriptionLanguage=safe_lang,
+                        )
+                    )
 
     async def handle_error(self, event: ErrorEvent) -> None:
-        await self._durable.append_wire_frame(
-            self.call_sid, "inbound", "error", event.model_dump(by_alias=True)
-        )
+        desc_redacted = PIIRedactor.redact(event.description)
+        if desc_redacted.count > 0:
+            self.guardrails.record_redactions(desc_redacted.count)
+            await self._durable.append_audit_event(
+                self.call_sid,
+                "PII_REDACTED",
+                "WARN",
+                f"Redacted {desc_redacted.count} sensitive item(s) from error frame.",
+                metadata={"source": "error", "count": desc_redacted.count},
+            )
+        safe_payload = event.model_dump(by_alias=True)
+        safe_payload["description"] = desc_redacted.text
+        await self._durable.append_wire_frame(self.call_sid, "inbound", "error", safe_payload)
         await self._durable.append_audit_event(
             self.call_sid,
             "RELAY_ERROR",
             "ERROR",
-            f"ConversationRelay error: {event.description}",
+            f"ConversationRelay error: {desc_redacted.text}",
         )
         await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
 
@@ -911,8 +1024,6 @@ class TurnOrchestrator:
         try:
             await self.cancel_active_turn()
             self.guardrails.request_handoff(reason_code, "")
-            self.guardrails.mark_handoff_in_progress()
-            self._status = "HANDOFF"
 
             packet = self._pending_handoff_packet
             if packet is None:
@@ -938,6 +1049,8 @@ class TurnOrchestrator:
             async with self._send_lock:
                 await self._send(end_msg)
             self._handoff_sent = True
+            self.guardrails.mark_handoff_in_progress()
+            self._status = "HANDOFF"
             try:
                 await self._durable.append_wire_frame(
                     self.call_sid, "outbound", end_msg.type, end_msg.model_dump(by_alias=True)
@@ -976,14 +1089,12 @@ class TurnOrchestrator:
                         "dtmf_buffer_len": len(self._dtmf_buffer),
                         "guardrail": self.guardrails.state.model_dump(),
                         "executed_actions": list(self._executed_actions),
+                        "active_language": self._active_language,
                     },
                     ttl_seconds=120,
                 )
                 return
-            if self.guardrails.state.stage not in (
-                CallStage.HANDOFF_REQUESTED,
-                CallStage.HANDOFF_IN_PROGRESS,
-            ):
+            if not self._handoff_sent:
                 self.guardrails.close()
                 self._status = "CLOSED"
             await self._persist_call_state(ended=True)
