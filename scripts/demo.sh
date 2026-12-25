@@ -25,6 +25,16 @@ if [[ ! -d "${ROOT_DIR}/frontend/node_modules" ]]; then
   exit 1
 fi
 
+if [[ ! -f "${ROOT_DIR}/backend/.env" && ! -f "${ROOT_DIR}/.env" && -f "${ROOT_DIR}/backend/.env.example" ]]; then
+  install -m 600 "${ROOT_DIR}/backend/.env.example" "${ROOT_DIR}/backend/.env"
+  echo "Created backend/.env from backend/.env.example (mode 0600)."
+fi
+
+if [[ ! -f "${ROOT_DIR}/frontend/.env.local" && -f "${ROOT_DIR}/frontend/.env.example" ]]; then
+  install -m 600 "${ROOT_DIR}/frontend/.env.example" "${ROOT_DIR}/frontend/.env.local"
+  echo "Created frontend/.env.local from frontend/.env.example (mode 0600)."
+fi
+
 BACKEND_PID=""
 FRONTEND_PID=""
 

@@ -1596,3 +1596,118 @@ async def test_startup_config_no_false_failover_info_guards_and_send_failure_han
     assert closed is not None
     assert closed["status"] == "CLOSED"
     await durable.close()
+
+
+def test_env_precedence_sanitization_logging_and_schema_parity(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    import logging
+
+    import structlog
+    import yaml
+    from pydantic_settings import SettingsConfigDict
+
+    from voice_agent.config import (
+        BACKEND_DIR,
+        DEFAULT_ENV_FILES,
+        DEFAULT_WELCOME_GREETING,
+        REPO_ROOT,
+        Settings,
+    )
+    from voice_agent.main import configure_logging
+
+    assert DEFAULT_ENV_FILES == (REPO_ROOT / ".env", BACKEND_DIR / ".env")
+
+    root_env = tmp_path / "root.env"
+    backend_env = tmp_path / "backend.env"
+    root_env.write_text(
+        "REGION=eu1\nLOG_LEVEL=debug\nALLOWED_ORIGINS=https://root.example\n"
+        "OPERATOR_API_KEY=from-root\nWELCOME_GREETING=   \nDATABASE_URL=\n",
+        encoding="utf-8",
+    )
+    backend_env.write_text(
+        "REGION=  us2  \nLOG_LEVEL=  warning  \nTWILIO_ACCOUNT_SID=  AC_TEST  \nOPERATOR_API_KEY=\n",
+        encoding="utf-8",
+    )
+
+    class _TestEnvSettings(Settings):
+        model_config = SettingsConfigDict(
+            env_file=(root_env, backend_env),
+            env_file_encoding="utf-8",
+            env_ignore_empty=True,
+            extra="ignore",
+        )
+
+    loaded = _TestEnvSettings()
+    assert loaded.region == "us2"
+    assert loaded.log_level == "WARNING"
+    assert loaded.allowed_origins == "https://root.example"
+    assert loaded.twilio_account_sid == "AC_TEST"
+    assert loaded.operator_api_key == "from-root"
+    assert loaded.welcome_greeting == DEFAULT_WELCOME_GREETING
+    assert loaded.database_url == "sqlite:///./data/aegis_voice.db"
+
+    blank_override = Settings(database_url="   ", twilio_public_domain="  ", region="   ")
+    assert blank_override.database_url == "sqlite:///./data/aegis_voice.db"
+    assert blank_override.twilio_public_domain == "http://localhost:8000"
+    assert blank_override.region == "us1"
+
+    monkeypatch.setenv("REGION", "ap1")
+    overridden = _TestEnvSettings()
+    assert overridden.region == "ap1"
+
+    prev_root_level = logging.getLogger().level
+    prev_uvicorn_levels = {
+        name: logging.getLogger(name).level
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access")
+    }
+    prev_structlog_config = structlog.get_config()
+    try:
+        assert configure_logging("warning") == logging.WARNING
+        assert logging.getLogger().level == logging.WARNING
+        assert logging.getLogger("uvicorn").level == logging.WARNING
+        assert configure_logging("INVALID_LEVEL") == logging.INFO
+    finally:
+        logging.getLogger().setLevel(prev_root_level)
+        for name, level in prev_uvicorn_levels.items():
+            logging.getLogger(name).setLevel(level)
+        structlog.configure(**prev_structlog_config)
+
+    example_keys: set[str] = set()
+    for line in (BACKEND_DIR / ".env.example").read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        example_keys.add(stripped.split("=", 1)[0].strip().lower())
+    assert example_keys == set(Settings.model_fields)
+
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    backend_compose_env = {
+        k.lower(): str(v) for k, v in compose["services"]["backend"]["environment"].items()
+    }
+    assert set(Settings.model_fields).issubset(backend_compose_env)
+    for key in (
+        "app_env",
+        "region",
+        "log_level",
+        "llm_provider",
+        "ttft_budget_ms",
+        "tool_timeout_ms",
+        "drain_timeout_seconds",
+    ):
+        assert not backend_compose_env[key].endswith(":-}"), (
+            f"{key} must have a non-empty Compose default"
+        )
+
+    frontend_compose_env = set(compose["services"]["frontend"]["environment"])
+    assert {
+        "APP_ENV",
+        "BACKEND_INTERNAL_URL",
+        "OPERATOR_API_KEY",
+        "CONSOLE_AUTH_TOKEN",
+        "OPS_PROXY_TRUST_UPSTREAM_AUTH",
+        "OPS_UPSTREAM_AUTH_HEADER",
+        "OPS_TRUST_PROXY_HEADERS",
+        "PUBLIC_APP_ORIGIN",
+    }.issubset(frontend_compose_env)
+    assert "NEXT_PUBLIC_API_URL" in compose["services"]["frontend"]["build"]["args"]

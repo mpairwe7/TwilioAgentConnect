@@ -104,9 +104,18 @@ Verify health: `curl http://127.0.0.1:8000/health/ready`
 
 ```bash
 cd frontend
+cp .env.example .env.local
 pnpm install
 pnpm dev
 ```
+
+For Docker Compose (`docker compose up --build`), copy the root template first:
+
+```bash
+cp .env.example .env
+```
+
+`Settings` loads `<repo>/.env` first and overrides with `backend/.env` (and process environment variables always win). `./scripts/demo.sh` automatically copies missing `backend/.env` and `frontend/.env.local` files from their `.env.example` templates.
 
 Open `http://localhost:3000` and try the **Call Simulator** tab to run real ConversationRelay JSON WebSocket sessions (with DTMF keypad, mid-sentence barge-in, slow-CRM filler/timeout triggers, and prompt-injection tests).
 

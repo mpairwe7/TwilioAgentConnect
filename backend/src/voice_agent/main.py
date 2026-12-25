@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
 import re
 import signal
@@ -46,9 +47,31 @@ from voice_agent.tools.runner import TimeoutToolRunner
 
 logger = structlog.get_logger(__name__)
 
+_LOG_LEVELS = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "WARN": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+def configure_logging(log_level: str) -> int:
+    level = _LOG_LEVELS.get(log_level.strip().upper(), logging.INFO)
+    logging.getLogger().setLevel(level)
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        logging.getLogger(logger_name).setLevel(level)
+    structlog.configure(
+        wrapper_class=structlog.make_filtering_bound_logger(level),
+        cache_logger_on_first_use=False,
+    )
+    return level
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or Settings()
+    configure_logging(cfg.log_level)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

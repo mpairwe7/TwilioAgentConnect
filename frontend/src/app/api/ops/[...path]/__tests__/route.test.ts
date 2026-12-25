@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveApiBase, toWsUrl } from "@/lib/api";
 import { DELETE as authDELETE, GET as authGET, POST as authPOST } from "../../../ops-auth/route";
 import { GET, POST } from "../route";
 
@@ -293,5 +296,36 @@ describe("Next.js /api/ops/[...path] auth proxy", () => {
     );
     expect(allowed.status).toBe(200);
     expect(fetchSpy.mock.calls[0][0]).toBe("http://backend:8000/api/system/twiml-preview");
+  });
+
+  it("handles empty NEXT_PUBLIC_API_URL fallback and keeps frontend/.env.example parity", () => {
+    expect(resolveApiBase("")).toBe("http://127.0.0.1:8000");
+    expect(resolveApiBase("   ")).toBe("http://127.0.0.1:8000");
+    expect(resolveApiBase("https://api.example.com///")).toBe("https://api.example.com");
+    expect(toWsUrl("/ws/ops", "")).toBe("ws://127.0.0.1:8000/ws/ops");
+    expect(toWsUrl("ws/ops", "HTTP://api.example.com/")).toBe("ws://api.example.com/ws/ops");
+    expect(toWsUrl("/ws/ops", "https://api.example.com/")).toBe("wss://api.example.com/ws/ops");
+
+    const examplePath = path.resolve(process.cwd(), ".env.example");
+    const declaredKeys = new Set(
+      readFileSync(examplePath, "utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("#") && line.includes("="))
+        .map((line) => line.split("=", 1)[0].trim()),
+    );
+    for (const key of [
+      "APP_ENV",
+      "NEXT_PUBLIC_API_URL",
+      "BACKEND_INTERNAL_URL",
+      "OPERATOR_API_KEY",
+      "CONSOLE_AUTH_TOKEN",
+      "OPS_PROXY_TRUST_UPSTREAM_AUTH",
+      "OPS_UPSTREAM_AUTH_HEADER",
+      "OPS_TRUST_PROXY_HEADERS",
+      "PUBLIC_APP_ORIGIN",
+    ]) {
+      expect(declaredKeys.has(key), `frontend/.env.example missing ${key}`).toBe(true);
+    }
   });
 });
